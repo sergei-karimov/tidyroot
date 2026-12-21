@@ -11,7 +11,7 @@ use tidyroot_core::testenv::FakeEnv;
 use tidyroot_core::{
     Action, BlockReason, CleanOptions, CleanReport, CmdOutput, Config, Env, Finding, Journal,
     ProcessInfo, ScanCtx, SkipReason, TrashedItem, allocated_size, clean, open_files,
-    purge_trashed, revalidate, scan_collect, trash_dir, trashed_in_session,
+    purge_trashed, purgeable, revalidate, scan_collect, trash_dir, trashed_in_session,
 };
 
 // ---------- helpers ----------
@@ -860,7 +860,7 @@ fn purge_only_touches_own_trash_items() {
     };
     let expected = allocated_size(&inside).bytes + allocated_size(&inside_link).bytes;
     let mut journal = Journal::create(&tmp.path().join("logs")).unwrap();
-    let freed = purge_trashed(
+    let report = purge_trashed(
         &[
             item(&inside),
             item(&inside_link),
@@ -880,7 +880,10 @@ fn purge_only_touches_own_trash_items() {
     );
     assert!(outside.join("data").exists());
     assert!(root.exists());
-    assert_eq!(freed, expected);
+    assert_eq!(report.bytes, expected);
+    assert_eq!(report.removed.len(), 2);
+    assert_eq!(report.skipped.len(), 4);
+    assert!(report.failed.is_empty());
     let text = fs::read_to_string(journal.path()).unwrap();
     assert_eq!(text.matches(r#""event":"purged""#).count(), 2, "{text}");
 }
@@ -902,7 +905,7 @@ fn purge_requires_matching_identity() {
         ino,
     };
     let mut journal = Journal::create(&tmp.path().join("logs")).unwrap();
-    let freed = purge_trashed(
+    let report = purge_trashed(
         &[
             // Same name, different inode: not the item Tidyroot trashed.
             item(&swapped, Some(m.dev()), Some(m.ino() + 1)),
@@ -912,7 +915,9 @@ fn purge_requires_matching_identity() {
         &root,
         &mut journal,
     );
-    assert_eq!(freed, 0);
+    assert_eq!(report.bytes, 0);
+    assert_eq!(report.skipped.len(), 2);
+    assert!(purgeable(&[item(&swapped, Some(m.dev()), Some(m.ino() + 1))], &root).is_empty());
     assert!(swapped.join("data").exists());
     assert!(unknown.join("data").exists());
 }
@@ -1329,9 +1334,12 @@ fn purge_failure_is_journaled() {
     let mut journal = Journal::create(&tmp.path().join("logs")).unwrap();
     // A read-only dir: its entries cannot be removed.
     fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
-    let freed = purge_trashed(&[item], &root, &mut journal);
+    let report = purge_trashed(std::slice::from_ref(&item), &root, &mut journal);
     fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(freed, 0);
+    assert_eq!(report.bytes, 0);
+    assert!(report.removed.is_empty());
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].1.contains("purge"), "{:?}", report.failed);
     let text = fs::read_to_string(journal.path()).unwrap();
     assert!(text.contains(r#""event":"failed""#), "{text}");
 }
@@ -1472,4 +1480,37 @@ fn artifacts_scope_matches_scan_depth_and_node_modules() {
         MISMATCH,
         "inside node_modules"
     );
+}
+
+#[test]
+fn purgeable_matches_what_purge_removes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Trash");
+    let (ok, gone, nested) = (root.join("ok"), root.join("gone"), root.join("d/nested"));
+    blob(&ok, 4096);
+    blob(&nested, 4096);
+    let item = |p: &Path, identity: bool| {
+        let m = fs::symlink_metadata(p).ok();
+        TrashedItem {
+            finding_id: "f".into(),
+            original: PathBuf::from("/orig"),
+            in_trash: p.to_path_buf(),
+            bytes: 1,
+            dev: m.as_ref().filter(|_| identity).map(|m| m.dev()),
+            ino: m.as_ref().filter(|_| identity).map(|m| m.ino()),
+        }
+    };
+    let items = [
+        item(&ok, true),
+        item(&gone, true),
+        item(&nested, true),
+        item(&ok, false),
+    ];
+    let p: Vec<_> = purgeable(&items, &root);
+    assert_eq!(p, vec![&items[0]]);
+    let mut journal = Journal::create(&tmp.path().join("logs")).unwrap();
+    let report = purge_trashed(&items, &root, &mut journal);
+    assert_eq!(report.removed, vec![items[0].clone()]);
+    assert_eq!(report.skipped.len(), 3);
+    assert!(!ok.exists());
 }

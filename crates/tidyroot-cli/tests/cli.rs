@@ -26,6 +26,45 @@ fn home_with_gradle() -> (tempfile::TempDir, PathBuf) {
     (home, caches)
 }
 
+/// A temp HOME with a user rule over a uniquely named directory, so parallel tests
+/// never collide on names in the shared real Trash. Returns `(home, id, dir)`.
+fn home_with_unique() -> (tempfile::TempDir, String, PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let name = format!(
+        "tr-{}",
+        home.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches('.')
+    );
+    let dir = home.path().join(&name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("blob"), vec![7u8; 1 << 20]).unwrap();
+    let rules = home.path().join(".config/tidyroot/rules.d");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(
+        rules.join("u.toml"),
+        format!(
+            r#"[[rule]]
+id = "uniq"
+category = "tool_caches"
+risk = "green"
+title = {{ en = "Unique" }}
+description = {{ en = "d" }}
+after_delete = {{ en = "a" }}
+
+[rule.kind]
+type = "paths"
+paths = ["~/{name}"]
+"#
+        ),
+    )
+    .unwrap();
+    let id = format!("uniq:{name}");
+    (home, id, dir)
+}
+
 /// Purges whatever the session in `home` moved to the real Trash, even when an assertion fails.
 struct PurgeGuard<'a>(&'a Path);
 
@@ -109,14 +148,14 @@ fn clean_with_eof_deletes_nothing() {
 
 #[test]
 fn clean_yes_moves_to_trash() {
-    let (home, caches) = home_with_gradle();
+    let (home, id, dir) = home_with_unique();
     let _guard = PurgeGuard(home.path());
     tidyroot(home.path())
-        .args(["clean", GRADLE_ID, "--yes", "--lang", "en"])
+        .args(["clean", &id, "--yes", "--lang", "en"])
         .assert()
         .success()
         .stdout(predicate::str::contains("purge-trash"));
-    assert!(!caches.exists());
+    assert!(!dir.exists());
     let trashed = journal_in_trash(home.path());
     assert_eq!(trashed.len(), 1);
     assert!(trashed[0].exists());
@@ -124,16 +163,24 @@ fn clean_yes_moves_to_trash() {
     tidyroot(home.path())
         .args(["purge-trash", "--last", "--yes", "--lang", "en"])
         .assert()
-        .success();
+        .success()
+        .stdout(predicate::str::contains("Permanently deleted: 1"));
     assert!(!trashed[0].exists());
+
+    // Everything is gone now: a repeat is a clean no-op, not an error.
+    tidyroot(home.path())
+        .args(["purge-trash", "--last", "--yes", "--lang", "en"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Nothing to delete permanently"));
 }
 
 #[test]
 fn purge_trash_no_answer_keeps_item() {
-    let (home, _) = home_with_gradle();
+    let (home, id, _) = home_with_unique();
     let _guard = PurgeGuard(home.path());
     tidyroot(home.path())
-        .args(["clean", GRADLE_ID, "--yes"])
+        .args(["clean", &id, "--yes"])
         .assert()
         .success();
     let trashed = journal_in_trash(home.path());
@@ -144,6 +191,76 @@ fn purge_trash_no_answer_keeps_item() {
         .success()
         .stdout(predicate::str::contains("Nothing deleted"));
     assert!(trashed[0].exists());
+}
+
+#[test]
+fn purge_reports_item_that_left_the_trash() {
+    let (home, id, _) = home_with_unique();
+    let _guard = PurgeGuard(home.path());
+    tidyroot(home.path())
+        .args(["clean", &id, "--yes"])
+        .assert()
+        .success();
+    let trashed = journal_in_trash(home.path());
+    let back = home.path().join("put-back");
+    fs::rename(&trashed[0], &back).unwrap();
+    tidyroot(home.path())
+        .args(["purge-trash", "--last", "--yes", "--lang", "en"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Nothing to delete permanently"))
+        .stdout(predicate::str::contains("Not removed"));
+    assert!(back.join("blob").exists());
+}
+
+#[test]
+fn russian_yes_answer_proceeds() {
+    let (home, id, dir) = home_with_unique();
+    let _guard = PurgeGuard(home.path());
+    tidyroot(home.path())
+        .args(["clean", &id, "--lang", "ru"])
+        .write_stdin("да\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Освобождено"));
+    assert!(!dir.exists());
+}
+
+#[test]
+fn blocked_id_mixed_with_valid_id_cleans_the_valid_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, id, dir) = home_with_unique();
+    let _guard = PurgeGuard(home.path());
+    let locked = home.path().join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("f"), "k").unwrap();
+    let _unlock = Unlock(locked.clone());
+    fs::write(
+        home.path().join(".config/tidyroot/rules.d/l.toml"),
+        r#"[[rule]]
+id = "locked-test"
+category = "tool_caches"
+risk = "green"
+title = { en = "Locked test" }
+description = { en = "d" }
+after_delete = { en = "a" }
+
+[rule.kind]
+type = "paths"
+paths = ["~/locked"]
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = tidyroot(home.path())
+        .args(["clean", &id, "locked-test:locked", "--yes", "--lang", "en"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout.contains("No access"), "{stdout}");
+    assert!(!dir.exists(), "valid id must be cleaned: {stdout}");
+    assert_eq!(journal_in_trash(home.path()).len(), 1);
 }
 
 #[test]

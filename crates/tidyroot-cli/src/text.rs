@@ -26,6 +26,7 @@ pub struct Text {
     pub will_purge: &'static str,
     pub items: &'static str,
     pub purged: &'static str,
+    pub purge_skipped: &'static str,
     /// Words accepted as "yes" besides `y`/`yes`.
     pub yes_words: &'static [&'static str],
 }
@@ -53,6 +54,7 @@ const EN: Text = Text {
     will_purge: "Will be deleted permanently from the Trash",
     items: "items",
     purged: "Permanently deleted",
+    purge_skipped: "Not removed (not in Trash any more or not the item Tidyroot moved)",
     yes_words: &[],
 };
 
@@ -79,6 +81,7 @@ const RU: Text = Text {
     will_purge: "Будет удалено навсегда из Корзины",
     items: "элементов",
     purged: "Удалено навсегда",
+    purge_skipped: "Не удалено (больше не в Корзине или не тот элемент, который переместил Tidyroot)",
     yes_words: &["д", "да"],
 };
 
@@ -105,6 +108,7 @@ const ET: Text = Text {
     will_purge: "Kustutatakse prügikastist jäädavalt",
     items: "üksust",
     purged: "Jäädavalt kustutatud",
+    purge_skipped: "Ei eemaldatud (pole enam prügikastis või pole see üksus, mille Tidyroot tõstis)",
     yes_words: &["j", "jah"],
 };
 

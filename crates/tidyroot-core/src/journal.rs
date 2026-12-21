@@ -142,15 +142,34 @@ fn session_key(name: &str) -> Option<(String, u32)> {
     (digits(date, 8) && digits(time, 6)).then(|| (stamp.to_string(), n))
 }
 
-/// The newest `session-*.jsonl` in `log_dir`, ordered by `(timestamp, collision suffix)`.
-pub fn latest_session(log_dir: &Path) -> Option<PathBuf> {
-    fs::read_dir(log_dir)
-        .ok()?
+/// All `session-*.jsonl` in `log_dir`, newest first by `(timestamp, collision suffix)`.
+fn sessions_newest_first(log_dir: &Path) -> Vec<PathBuf> {
+    let Ok(dir) = fs::read_dir(log_dir) else {
+        return Vec::new();
+    };
+    let mut sessions: Vec<_> = dir
         .filter_map(Result::ok)
         .filter_map(|e| {
             let key = session_key(e.file_name().to_str()?)?;
             Some((key, e.path()))
         })
-        .max()
-        .map(|(_, path)| path)
+        .collect();
+    sessions.sort_by(|a, b| b.cmp(a));
+    sessions.into_iter().map(|(_, p)| p).collect()
+}
+
+/// The newest `session-*.jsonl` in `log_dir`, ordered by `(timestamp, collision suffix)`.
+pub fn latest_session(log_dir: &Path) -> Option<PathBuf> {
+    sessions_newest_first(log_dir).into_iter().next()
+}
+
+/// The newest session that moved at least one item to the Trash (so a later
+/// purge-only or empty session does not hide it); `None` if there is none.
+pub fn latest_trash_session(log_dir: &Path) -> io::Result<Option<PathBuf>> {
+    for session in sessions_newest_first(log_dir) {
+        if !trashed_in_session(&session)?.is_empty() {
+            return Ok(Some(session));
+        }
+    }
+    Ok(None)
 }

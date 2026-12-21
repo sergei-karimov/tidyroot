@@ -13,7 +13,8 @@ use tidyroot_core::i18n::{Lang, lang_from_apple_languages};
 use tidyroot_core::rules::Risk;
 use tidyroot_core::{
     Action, CleanOptions, Config, Env, Finding, Journal, ScanCtx, ScanEvent, SystemEnv,
-    latest_session, purge_trashed, scan_collect, selected_total, trash_dir, trashed_in_session,
+    allocated_size, latest_trash_session, purge_trashed, purgeable, scan_collect, selected_total,
+    trash_dir, trashed_in_session,
 };
 
 #[derive(Parser)]
@@ -46,7 +47,7 @@ enum Cmd {
         /// Do not ask for confirmation
         #[arg(long)]
         yes: bool,
-        /// Delete instead of moving to the Trash
+        /// Delete instead of moving to the Trash (the config's permanent_delete is not applied by the CLI)
         #[arg(long)]
         permanent: bool,
         #[arg(long, value_parser = parse_lang)]
@@ -394,28 +395,29 @@ fn clean_cmd(app: &App, ids: &[String], defaults: bool, yes: bool, permanent: bo
 fn purge_cmd(app: &App, yes: bool) -> Result<i32> {
     let t = text(app.lang);
     let lang = app.lang;
-    let items = match latest_session(&app.log_dir) {
-        Some(session) => trashed_in_session(&session)
-            .with_context(|| format!("cannot read {}", session.display()))?,
-        None => Vec::new(),
-    };
-    // Only items still in the Trash are offered; the core re-checks each one's identity.
-    let present: Vec<_> = items
-        .into_iter()
-        .filter(|i| std::fs::symlink_metadata(&i.in_trash).is_ok())
-        .collect();
-    if present.is_empty() {
+    let items =
+        match latest_trash_session(&app.log_dir).context("cannot read the journal directory")? {
+            Some(session) => trashed_in_session(&session)
+                .with_context(|| format!("cannot read {}", session.display()))?,
+            None => Vec::new(),
+        };
+    let trash = trash_dir().context("cannot locate the Trash")?;
+    let qualifying = purgeable(&items, &trash);
+    if qualifying.is_empty() {
         println!("{}", t.nothing_to_purge);
+        if !items.is_empty() {
+            println!("{}: {}", t.purge_skipped, items.len());
+        }
         return Ok(0);
     }
-    let bytes: u64 = present
+    let bytes: u64 = qualifying
         .iter()
-        .map(|i| tidyroot_core::allocated_size(&i.in_trash).bytes)
+        .map(|i| allocated_size(&i.in_trash).bytes)
         .sum();
     println!(
         "{}: {} {} ({})",
         t.will_purge,
-        present.len(),
+        qualifying.len(),
         t.items,
         format_size(bytes)
     );
@@ -423,11 +425,22 @@ fn purge_cmd(app: &App, yes: bool) -> Result<i32> {
         println!("{}", t.nothing_deleted);
         return Ok(0);
     }
-    let trash = trash_dir().context("cannot locate the Trash")?;
     let mut journal = Journal::create(&app.log_dir).context("cannot create the journal")?;
-    let removed = purge_trashed(&present, &trash, &mut journal);
-    println!("{}: {}", t.purged, format_size(removed));
-    Ok(0)
+    let report = purge_trashed(&items, &trash, &mut journal);
+    println!(
+        "{}: {} {} ({})",
+        t.purged,
+        report.removed.len(),
+        t.items,
+        format_size(report.bytes)
+    );
+    for item in &report.skipped {
+        println!("{}: {}", t.purge_skipped, item.in_trash.display());
+    }
+    for (item, err) in &report.failed {
+        println!("{}: {} — {err}", t.failed, item.in_trash.display());
+    }
+    Ok(i32::from(!report.failed.is_empty()))
 }
 
 #[cfg(test)]

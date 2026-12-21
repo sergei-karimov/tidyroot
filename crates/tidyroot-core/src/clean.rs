@@ -269,38 +269,80 @@ fn same_identity(item: &TrashedItem, m: &std::fs::Metadata) -> bool {
     item.dev == Some(m.dev()) && item.ino == Some(m.ino())
 }
 
-/// Permanently removes the items Tidyroot moved to the Trash that are still
-/// there. An item qualifies only if it lies directly inside `trash_root`
-/// (callers pass `trash_dir()`), still exists, and has the `(dev, ino)` recorded
-/// when it was trashed; an item without a recorded identity is never removed.
+/// Outcome of [`purge_trashed`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PurgeReport {
+    pub removed: Vec<TrashedItem>,
+    /// Not purgeable: outside the Trash root, gone, or no longer the item Tidyroot moved.
+    pub skipped: Vec<TrashedItem>,
+    pub failed: Vec<(TrashedItem, String)>,
+    /// Bytes (allocated size) of the removed items.
+    pub bytes: u64,
+}
+
+/// The items that [`purge_trashed`] would remove: directly inside `trash_root`
+/// (callers pass `trash_dir()`), still existing, and with the `(dev, ino)`
+/// recorded when they were trashed. An item without a recorded identity never qualifies.
+pub fn purgeable<'a>(items: &'a [TrashedItem], trash_root: &Path) -> Vec<&'a TrashedItem> {
+    items
+        .iter()
+        .filter(|item| {
+            in_trash_root(&item.in_trash, trash_root)
+                && std::fs::symlink_metadata(&item.in_trash).is_ok_and(|m| same_identity(item, &m))
+        })
+        .collect()
+}
+
+/// Permanently removes the purgeable items (qualification
+/// in [`purgeable`]); the identity is re-checked right before each removal.
 /// Every removal and failure is journaled; after a journal write failure no
-/// further item is removed, so nothing is removed unrecorded. Returns the bytes removed.
-pub fn purge_trashed(items: &[TrashedItem], trash_root: &Path, journal: &mut Journal) -> u64 {
-    let mut total = 0;
+/// further item is removed (the rest are reported as failed), so nothing is removed unrecorded.
+pub fn purge_trashed(
+    items: &[TrashedItem],
+    trash_root: &Path,
+    journal: &mut Journal,
+) -> PurgeReport {
+    let mut report = PurgeReport::default();
+    let mut journal_broken = false;
     for item in items {
+        if journal_broken {
+            report
+                .failed
+                .push((item.clone(), "not attempted: journal write failed".into()));
+            continue;
+        }
         let p = &item.in_trash;
         if !in_trash_root(p, trash_root) {
+            report.skipped.push(item.clone());
             continue;
         }
         // Measured first: only the identity check runs right before the removal.
         let bytes = allocated_size(p).bytes;
         match std::fs::symlink_metadata(p) {
             Ok(m) if same_identity(item, &m) => {}
-            _ => continue,
+            _ => {
+                report.skipped.push(item.clone());
+                continue;
+            }
         }
         let event = match remove_path(p) {
             Ok(()) => {
-                total += bytes;
+                report.bytes += bytes;
+                report.removed.push(item.clone());
                 JournalEvent::Purged { path: p.clone() }
             }
-            Err(e) => JournalEvent::Failed {
-                finding_id: item.finding_id.clone(),
-                error: format!("purge {}: {e}", p.display()),
-            },
+            Err(e) => {
+                let error = format!("purge {}: {e}", p.display());
+                report.failed.push((item.clone(), error.clone()));
+                JournalEvent::Failed {
+                    finding_id: item.finding_id.clone(),
+                    error,
+                }
+            }
         };
         if journal.record(&event).is_err() {
-            break;
+            journal_broken = true;
         }
     }
-    total
+    report
 }

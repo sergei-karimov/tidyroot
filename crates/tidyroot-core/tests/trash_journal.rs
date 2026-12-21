@@ -2,8 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use tidyroot_core::{
-    Journal, JournalEvent, TrashedItem, latest_session, move_to_trash, trash_dir,
-    trashed_in_session,
+    Journal, JournalEvent, TrashedItem, latest_session, latest_trash_session, move_to_trash,
+    trash_dir, trashed_in_session,
 };
 
 /// Removes what a test put into the real Trash, even when an assertion fails.
@@ -262,4 +262,28 @@ fn trashed_line_without_identity_still_parses() {
     let items = trashed_in_session(&p).unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!((items[0].dev, items[0].ino), (None, None));
+}
+
+#[test]
+fn latest_trash_session_skips_newer_sessions_without_trashed_items() {
+    let tmp = tempfile::tempdir().unwrap();
+    let line = |name: &str| {
+        let mut j = Journal::create(&tmp.path().join("scratch")).unwrap();
+        j.record(&JournalEvent::Trashed(item(name))).unwrap();
+        fs::read_to_string(j.path()).unwrap()
+    };
+    fs::write(tmp.path().join("session-20260101-000000.jsonl"), line("a")).unwrap();
+    fs::write(
+        tmp.path().join("session-20260301-000000.jsonl"),
+        "{\"event\":\"purged\",\"path\":\"/x\"}\n",
+    )
+    .unwrap();
+    fs::write(tmp.path().join("session-20260401-000000.jsonl"), "").unwrap();
+    let p = latest_trash_session(tmp.path()).unwrap().unwrap();
+    assert_eq!(p.file_name().unwrap(), "session-20260101-000000.jsonl");
+    assert!(
+        latest_trash_session(&tmp.path().join("none"))
+            .unwrap()
+            .is_none()
+    );
 }
