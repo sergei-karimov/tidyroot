@@ -38,6 +38,11 @@ pub enum JournalEvent {
     Purged {
         path: PathBuf,
     },
+    /// An action was attempted (or could not be attempted) and did not complete.
+    Failed {
+        finding_id: String,
+        error: String,
+    },
 }
 
 #[derive(Serialize)]

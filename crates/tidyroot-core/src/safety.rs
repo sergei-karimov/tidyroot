@@ -1,9 +1,15 @@
 //! Running-app and in-use safety checks.
 
-use crate::env::{ProcessInfo, is_app_running};
-use crate::finding::BlockReason;
+use crate::env::{Env, ProcessInfo, is_app_running};
+use crate::finding::{Action, BlockReason, Finding, ScanCtx};
+use crate::i18n::Lang;
 use crate::paths::{canonicalize_lenient, expand};
+use crate::protected::{is_deletable_app_bundle, is_protected};
 use crate::rules::Rule;
+use crate::strategies::worktrees::{block_for, worktree_status};
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// `AppRunning` if any of `rule.running_apps` runs; `InUse` if a process executable
@@ -39,4 +45,182 @@ pub fn in_use_block(paths: &[PathBuf], procs: &[ProcessInfo]) -> Option<BlockRea
             .any(|r| p.exe.starts_with(r) || canon.as_ref().is_some_and(|c| c.starts_with(r)));
         hit.then_some(BlockReason::InUse { pid: p.pid })
     })
+}
+
+/// Why a finding was not executed at clean time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SkipReason {
+    /// Nothing the finding refers to exists any more.
+    Gone,
+    Blocked(BlockReason),
+}
+
+impl SkipReason {
+    pub fn message(&self, lang: Lang) -> String {
+        match (self, lang) {
+            (SkipReason::Gone, Lang::En) => "No longer exists".into(),
+            (SkipReason::Gone, Lang::Ru) => "Больше не существует".into(),
+            (SkipReason::Gone, Lang::Et) => "Enam ei eksisteeri".into(),
+            (SkipReason::Blocked(b), _) => b.message(lang),
+        }
+    }
+}
+
+/// Files open by running processes, from one `lsof -n -P -F pn` call.
+///
+/// Only absolute `n` paths are kept. A non-zero exit with output is normal for
+/// lsof (permission noise); a spawn failure, empty output or a malformed record
+/// is an error, so callers fail closed.
+pub fn open_files(env: &dyn Env) -> io::Result<Vec<(u32, PathBuf)>> {
+    let out = env.run("lsof", &["-n", "-P", "-F", "pn"], None)?;
+    if out.stdout.trim().is_empty() {
+        return Err(io::Error::other(format!(
+            "lsof produced no output: {}",
+            out.stderr.trim()
+        )));
+    }
+    let mut pid = None;
+    let mut files = Vec::new();
+    for line in out.stdout.lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            pid = Some(
+                p.parse::<u32>()
+                    .map_err(|_| io::Error::other(format!("bad lsof pid line: {line:?}")))?,
+            );
+        } else if let Some(name) = line.strip_prefix('n') {
+            let pid = pid.ok_or_else(|| io::Error::other("lsof file before any pid"))?;
+            if Path::new(name).is_absolute() {
+                files.push((pid, PathBuf::from(name)));
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Live system state read for revalidation: the process list once, and the
+/// open-file list once, on first need (each `clean` call builds one).
+pub(crate) struct LiveState<'a> {
+    env: &'a dyn Env,
+    procs: io::Result<Vec<ProcessInfo>>,
+    /// Open files with their canonical forms added, so lookups stay lexical.
+    open: OnceCell<io::Result<Vec<(u32, PathBuf)>>>,
+}
+
+impl<'a> LiveState<'a> {
+    pub(crate) fn new(env: &'a dyn Env) -> Self {
+        LiveState {
+            env,
+            procs: env.processes(),
+            open: OnceCell::new(),
+        }
+    }
+
+    fn open(&self) -> &io::Result<Vec<(u32, PathBuf)>> {
+        self.open.get_or_init(|| {
+            open_files(self.env).map(|files| {
+                let mut canon: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+                let mut all = Vec::with_capacity(files.len());
+                for (pid, p) in files {
+                    let c = canon
+                        .entry(p.clone())
+                        .or_insert_with(|| p.canonicalize().ok().filter(|c| c != &p))
+                        .clone();
+                    all.push((pid, p));
+                    all.extend(c.map(|c| (pid, c)));
+                }
+                all
+            })
+        })
+    }
+}
+
+/// `InUse` if an open file equals or lies under any of `paths` (given or canonical).
+fn open_file_block(paths: &[PathBuf], open: &[(u32, PathBuf)]) -> Option<BlockReason> {
+    let roots: Vec<PathBuf> = paths
+        .iter()
+        .flat_map(|p| [Some(p.clone()), canonicalize_lenient(p)])
+        .flatten()
+        .collect();
+    open.iter()
+        .find(|(_, f)| roots.iter().any(|r| f.starts_with(r)))
+        .map(|(pid, _)| BlockReason::InUse { pid: *pid })
+}
+
+/// Paths of a Trash action that still exist (a dangling symlink counts).
+pub(crate) fn existing_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .cloned()
+        .collect()
+}
+
+/// Re-checks `f` against the live system immediately before its action.
+/// Reads the process and open-file lists itself; `clean` shares one read per call.
+pub fn revalidate(f: &Finding, rule: &Rule, ctx: &ScanCtx) -> Result<(), SkipReason> {
+    revalidate_in(f, rule, ctx, &LiveState::new(ctx.env))
+}
+
+/// First failing check wins: process list, existence, protection, worktree
+/// state, running apps / in-use executables, open files.
+pub(crate) fn revalidate_in(
+    f: &Finding,
+    rule: &Rule,
+    ctx: &ScanCtx,
+    live: &LiveState,
+) -> Result<(), SkipReason> {
+    let env = ctx.env;
+    let home = env.home();
+    let blocked = |b: BlockReason| Err(SkipReason::Blocked(b));
+    let Ok(procs) = &live.procs else {
+        return blocked(BlockReason::ProcessCheckUnavailable);
+    };
+    let targets = match &f.action {
+        Action::Trash { paths } => {
+            let existing = existing_paths(paths);
+            if existing.is_empty() {
+                return Err(SkipReason::Gone);
+            }
+            let apps = env.applications_dirs();
+            if existing
+                .iter()
+                .any(|p| is_protected(p, home) && !is_deletable_app_bundle(p, &apps))
+            {
+                return blocked(BlockReason::Protected);
+            }
+            existing
+        }
+        Action::Worktree { repo, path } => {
+            if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+                return Err(SkipReason::Gone);
+            }
+            if is_protected(path, home) {
+                return blocked(BlockReason::Protected);
+            }
+            match worktree_status(env, path, repo) {
+                Ok(status) => {
+                    if let Some(b) = block_for(&status) {
+                        return blocked(b);
+                    }
+                }
+                // Cannot verify the worktree is safe: fail closed.
+                Err(_) => return blocked(BlockReason::NoAccess),
+            }
+            vec![path.clone()]
+        }
+        Action::Command { program, .. } => {
+            if env.which(program).is_none() {
+                return Err(SkipReason::Gone);
+            }
+            return running_app_block(rule, procs, home).map_or(Ok(()), blocked);
+        }
+    };
+    if let Some(b) = running_app_block(rule, procs, home).or_else(|| in_use_block(&targets, procs))
+    {
+        return blocked(b);
+    }
+    match live.open() {
+        Ok(open) => open_file_block(&targets, open).map_or(Ok(()), blocked),
+        Err(_) => blocked(BlockReason::ProcessCheckUnavailable),
+    }
 }

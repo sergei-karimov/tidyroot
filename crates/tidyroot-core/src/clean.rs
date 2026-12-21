@@ -1,0 +1,262 @@
+//! Executes selected findings. Every finding is re-checked (`revalidate`)
+//! immediately before its action; anything that changed is skipped.
+
+use crate::catalog::Catalog;
+use crate::finding::{Action, Finding, ScanCtx};
+use crate::i18n::Lang;
+use crate::journal::{Journal, JournalEvent, TrashedItem};
+use crate::safety::{LiveState, SkipReason, existing_paths, revalidate_in};
+use crate::size::allocated_size;
+use crate::trash::move_to_trash;
+use std::cmp::Reverse;
+use std::io;
+use std::path::{Component, Path};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CleanOptions {
+    /// Delete instead of moving to the Trash (Trash actions only; a worktree
+    /// always goes to the Trash so it can be restored).
+    pub permanent: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CleanReport {
+    pub freed_bytes: u64,
+    pub trashed: Vec<TrashedItem>,
+    /// `(finding id, reason)`.
+    pub skipped: Vec<(String, SkipReason)>,
+    /// `(finding id, error)`.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Commands first, then worktrees, then Trash paths (so items inside a
+/// worktree come after it); largest first within each group.
+fn rank(f: &Finding) -> (u8, Reverse<u64>) {
+    let group = match f.action {
+        Action::Command { .. } => 0,
+        Action::Worktree { .. } => 1,
+        Action::Trash { .. } => 2,
+    };
+    (group, Reverse(f.bytes))
+}
+
+struct Run<'a> {
+    report: CleanReport,
+    journal: &'a mut Journal,
+}
+
+impl Run<'_> {
+    /// Journals `event`; a journal write failure is reported against `id`.
+    fn log(&mut self, id: &str, event: JournalEvent) {
+        if let Err(e) = self.journal.record(&event) {
+            self.report
+                .failed
+                .push((id.to_string(), format!("journal write failed: {e}")));
+        }
+    }
+
+    fn skip(&mut self, f: &Finding, reason: SkipReason) {
+        self.log(
+            &f.id,
+            JournalEvent::Skipped {
+                finding_id: f.id.clone(),
+                reason: reason.message(Lang::En),
+            },
+        );
+        self.report.skipped.push((f.id.clone(), reason));
+    }
+
+    fn fail(&mut self, f: &Finding, error: String) {
+        self.log(
+            &f.id,
+            JournalEvent::Failed {
+                finding_id: f.id.clone(),
+                error: error.clone(),
+            },
+        );
+        self.report.failed.push((f.id.clone(), error));
+    }
+
+    fn trash(&mut self, f: &Finding, path: &Path) -> bool {
+        let bytes = allocated_size(path).bytes;
+        match move_to_trash(path) {
+            Ok(in_trash) => {
+                let item = TrashedItem {
+                    finding_id: f.id.clone(),
+                    original: path.to_path_buf(),
+                    in_trash,
+                    bytes,
+                };
+                self.log(&f.id, JournalEvent::Trashed(item.clone()));
+                self.report.trashed.push(item);
+                self.report.freed_bytes += bytes;
+                true
+            }
+            Err(e) => {
+                self.fail(f, format!("{}: {e}", path.display()));
+                false
+            }
+        }
+    }
+
+    fn delete(&mut self, f: &Finding, path: &Path) {
+        let bytes = allocated_size(path).bytes;
+        match remove_path(path) {
+            Ok(()) => {
+                self.log(
+                    &f.id,
+                    JournalEvent::Deleted {
+                        finding_id: f.id.clone(),
+                        path: path.to_path_buf(),
+                        bytes,
+                    },
+                );
+                self.report.freed_bytes += bytes;
+            }
+            Err(e) => self.fail(f, format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// Runs a command, journals it; `Ok(())` only on a successful exit.
+    fn command(
+        &mut self,
+        f: &Finding,
+        ctx: &ScanCtx,
+        program: &str,
+        args: &[&str],
+    ) -> Result<(), String> {
+        let (success, stderr) = match ctx.env.run(program, args, None) {
+            Ok(out) => (out.success, out.stderr),
+            Err(e) => (false, e.to_string()),
+        };
+        self.log(
+            &f.id,
+            JournalEvent::CommandRun {
+                finding_id: f.id.clone(),
+                program: program.to_string(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+                success,
+                stderr: stderr.clone(),
+            },
+        );
+        if success {
+            Ok(())
+        } else {
+            let stderr = stderr.trim();
+            Err(format!(
+                "{program} {} failed: {}",
+                args.join(" "),
+                if stderr.is_empty() {
+                    "non-zero exit"
+                } else {
+                    stderr
+                }
+            ))
+        }
+    }
+}
+
+/// Removes `path` without following a symlink at `path` itself.
+fn remove_path(path: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Executes `selected`. A finding blocked at scan time is never executed; every
+/// other one is revalidated immediately before its action. Every outcome is journaled.
+pub fn clean(
+    selected: &[Finding],
+    catalog: &Catalog,
+    ctx: &ScanCtx,
+    opts: &CleanOptions,
+    journal: &mut Journal,
+    progress: &mut dyn FnMut(&Finding),
+) -> CleanReport {
+    let mut order: Vec<&Finding> = selected.iter().collect();
+    order.sort_by_key(|f| rank(f));
+    let live = LiveState::new(ctx.env);
+    let mut run = Run {
+        report: CleanReport::default(),
+        journal,
+    };
+    for f in order {
+        progress(f);
+        if let Some(b) = &f.blocked {
+            run.skip(f, SkipReason::Blocked(b.clone()));
+            continue;
+        }
+        let Some(rule) = catalog.get(&f.rule_id) else {
+            run.fail(
+                f,
+                format!("rule {} not in catalog; not executed", f.rule_id),
+            );
+            continue;
+        };
+        if let Err(reason) = revalidate_in(f, rule, ctx, &live) {
+            run.skip(f, reason);
+            continue;
+        }
+        match &f.action {
+            Action::Trash { paths } => {
+                // Only the paths that still exist (revalidated just above).
+                for path in existing_paths(paths) {
+                    if opts.permanent {
+                        run.delete(f, &path);
+                    } else {
+                        run.trash(f, &path);
+                    }
+                }
+            }
+            Action::Worktree { repo, path } => {
+                if !run.trash(f, path) {
+                    continue;
+                }
+                let Some(repo) = repo.to_str() else {
+                    run.fail(f, "git worktree prune: non-UTF-8 repo path".into());
+                    continue;
+                };
+                if let Err(e) = run.command(f, ctx, "git", &["-C", repo, "worktree", "prune"]) {
+                    run.fail(f, e);
+                }
+            }
+            Action::Command { program, args } => {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                match run.command(f, ctx, program, &args) {
+                    Ok(()) => run.report.freed_bytes += f.bytes,
+                    Err(e) => run.fail(f, e),
+                }
+            }
+        }
+    }
+    run.report
+}
+
+/// True iff `p` is an entry directly inside `trash_root`, judged lexically
+/// (no `..`, both absolute), so nothing outside the Trash can match.
+fn in_trash_root(p: &Path, trash_root: &Path) -> bool {
+    let clean = |x: &Path| x.is_absolute() && !x.components().any(|c| c == Component::ParentDir);
+    clean(p) && clean(trash_root) && p.parent() == Some(trash_root)
+}
+
+/// Permanently removes the items Tidyroot moved to the Trash that are still
+/// there. Items outside `trash_root` (callers pass `trash_dir()`) or already
+/// gone are ignored. Returns the bytes removed.
+pub fn purge_trashed(items: &[TrashedItem], trash_root: &Path, journal: &mut Journal) -> u64 {
+    let mut total = 0;
+    for item in items {
+        let p = &item.in_trash;
+        if !in_trash_root(p, trash_root) || std::fs::symlink_metadata(p).is_err() {
+            continue;
+        }
+        let bytes = allocated_size(p).bytes;
+        if remove_path(p).is_ok() {
+            total += bytes;
+            // The item is already gone; a journal failure cannot undo that.
+            let _ = journal.record(&JournalEvent::Purged { path: p.clone() });
+        }
+    }
+    total
+}
