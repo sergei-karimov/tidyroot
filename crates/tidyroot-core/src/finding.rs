@@ -35,6 +35,8 @@ pub enum BlockReason {
     Protected,
     /// The process list could not be read, so running-app/in-use safety cannot be verified.
     ProcessCheckUnavailable,
+    /// The action is not one its rule's strategy could have produced.
+    RuleMismatch,
 }
 
 impl BlockReason {
@@ -67,6 +69,15 @@ impl BlockReason {
             }
             (ProcessCheckUnavailable, Lang::Ru) => {
                 "Не удалось проверить запущенные процессы; пропущено ради безопасности".into()
+            }
+            (RuleMismatch, Lang::En) => {
+                "This item does not match its rule — it was not cleaned".into()
+            }
+            (RuleMismatch, Lang::Ru) => {
+                "Элемент не соответствует своему правилу — он не очищен".into()
+            }
+            (RuleMismatch, Lang::Et) => {
+                "See üksus ei vasta oma reeglile — seda ei puhastatud".into()
             }
             (ProcessCheckUnavailable, Lang::Et) => {
                 "Käimasolevaid protsesse ei saa kontrollida; turvalisuse huvides vahele jäetud"

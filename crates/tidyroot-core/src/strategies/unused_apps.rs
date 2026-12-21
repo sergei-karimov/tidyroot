@@ -8,13 +8,33 @@ use crate::size::allocated_size;
 use crate::strategies::worktrees::format_date;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 fn writable(dir: &Path) -> bool {
     CString::new(dir.as_os_str().as_bytes())
         // SAFETY: `c` is a valid NUL-terminated string for the duration of the call.
         .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+}
+
+/// True iff `path` is the deletable bundle of one of the rule's apps, or one of
+/// its expanded leftovers (or inside one).
+pub fn owns_path(rule: &Rule, path: &Path, home: &Path, app_dirs: &[PathBuf]) -> bool {
+    let Kind::UnusedApps { apps } = &rule.kind else {
+        return false;
+    };
+    if path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    apps.iter().any(|app| {
+        let bundle = app_dirs.iter().any(|d| d.join(&app.bundle) == path)
+            && is_deletable_app_bundle(path, app_dirs);
+        bundle
+            || app
+                .leftovers
+                .iter()
+                .any(|pat| expand(pat, home).iter().any(|q| path.starts_with(q)))
+    })
 }
 
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {

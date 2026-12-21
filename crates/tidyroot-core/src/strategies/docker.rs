@@ -140,6 +140,14 @@ fn texts(key: &str) -> (Localized, Localized, Localized) {
     }
 }
 
+/// True iff `program args` is one of the prune commands this strategy emits.
+pub fn is_own_command(program: &str, args: &[String]) -> bool {
+    program == "docker"
+        && GROUPS
+            .iter()
+            .any(|g| g.args.iter().copied().eq(args.iter().map(String::as_str)))
+}
+
 /// True when Docker.raw is larger than the data it holds by more than the slack.
 fn raw_bloated(allocated: u64, sizes_sum: u64) -> bool {
     allocated > sizes_sum.saturating_add(RAW_SLACK)

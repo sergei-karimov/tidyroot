@@ -10,7 +10,8 @@ use crate::size::allocated_size;
 use crate::trash::move_to_trash;
 use std::cmp::Reverse;
 use std::io;
-use std::path::{Component, Path};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CleanOptions {
@@ -77,13 +78,15 @@ impl Run<'_> {
         self.report.failed.push((f.id.clone(), error));
     }
 
-    fn trash(&mut self, f: &Finding, path: &Path) -> bool {
-        let bytes = allocated_size(path).bytes;
+    fn trash(&mut self, f: &Finding, path: &Path, bytes: u64) -> bool {
         match move_to_trash(path) {
             Ok(in_trash) => {
+                let id = std::fs::symlink_metadata(&in_trash).ok();
                 let item = TrashedItem {
                     finding_id: f.id.clone(),
                     original: path.to_path_buf(),
+                    dev: id.as_ref().map(|m| m.dev()),
+                    ino: id.as_ref().map(|m| m.ino()),
                     in_trash,
                     bytes,
                 };
@@ -99,8 +102,7 @@ impl Run<'_> {
         }
     }
 
-    fn delete(&mut self, f: &Finding, path: &Path) {
-        let bytes = allocated_size(path).bytes;
+    fn delete(&mut self, f: &Finding, path: &Path, bytes: u64) {
         match remove_path(path) {
             Ok(()) => {
                 self.log(
@@ -195,23 +197,44 @@ pub fn clean(
             );
             continue;
         };
-        if let Err(reason) = revalidate_in(f, rule, ctx, &live) {
-            run.skip(f, reason);
-            continue;
+        // Sizes are measured before the re-check, so nothing slow runs between
+        // the re-check and the action.
+        let sizes: Vec<(PathBuf, u64)> = match &f.action {
+            Action::Trash { paths } => existing_paths(paths),
+            Action::Worktree { path, .. } => vec![path.clone()],
+            Action::Command { .. } => Vec::new(),
         }
+        .into_iter()
+        .map(|p| {
+            let bytes = allocated_size(&p).bytes;
+            (p, bytes)
+        })
+        .collect();
+        let size_of = |p: &Path| sizes.iter().find(|(q, _)| q == p).map_or(0, |(_, b)| *b);
+        let targets = match revalidate_in(f, rule, ctx, &live) {
+            Ok(targets) => targets,
+            Err(reason) => {
+                run.skip(f, reason);
+                continue;
+            }
+        };
         match &f.action {
-            Action::Trash { paths } => {
-                // Only the paths that still exist (revalidated just above).
-                for path in existing_paths(paths) {
+            Action::Trash { .. } => {
+                // Exactly the vetted paths, never re-derived.
+                for path in &targets {
                     if opts.permanent {
-                        run.delete(f, &path);
+                        run.delete(f, path, size_of(path));
                     } else {
-                        run.trash(f, &path);
+                        run.trash(f, path, size_of(path));
                     }
                 }
             }
-            Action::Worktree { repo, path } => {
-                if !run.trash(f, path) {
+            Action::Worktree { repo, .. } => {
+                let [path] = targets.as_slice() else {
+                    run.fail(f, "worktree revalidation returned no single path".into());
+                    continue;
+                };
+                if !run.trash(f, path, size_of(path)) {
                     continue;
                 }
                 let Some(repo) = repo.to_str() else {
@@ -241,21 +264,42 @@ fn in_trash_root(p: &Path, trash_root: &Path) -> bool {
     clean(p) && clean(trash_root) && p.parent() == Some(trash_root)
 }
 
+/// True iff `m` describes the very file system object Tidyroot trashed as `item`.
+fn same_identity(item: &TrashedItem, m: &std::fs::Metadata) -> bool {
+    item.dev == Some(m.dev()) && item.ino == Some(m.ino())
+}
+
 /// Permanently removes the items Tidyroot moved to the Trash that are still
-/// there. Items outside `trash_root` (callers pass `trash_dir()`) or already
-/// gone are ignored. Returns the bytes removed.
+/// there. An item qualifies only if it lies directly inside `trash_root`
+/// (callers pass `trash_dir()`), still exists, and has the `(dev, ino)` recorded
+/// when it was trashed; an item without a recorded identity is never removed.
+/// Every removal and failure is journaled; after a journal write failure no
+/// further item is removed, so nothing is removed unrecorded. Returns the bytes removed.
 pub fn purge_trashed(items: &[TrashedItem], trash_root: &Path, journal: &mut Journal) -> u64 {
     let mut total = 0;
     for item in items {
         let p = &item.in_trash;
-        if !in_trash_root(p, trash_root) || std::fs::symlink_metadata(p).is_err() {
+        if !in_trash_root(p, trash_root) {
             continue;
         }
+        // Measured first: only the identity check runs right before the removal.
         let bytes = allocated_size(p).bytes;
-        if remove_path(p).is_ok() {
-            total += bytes;
-            // The item is already gone; a journal failure cannot undo that.
-            let _ = journal.record(&JournalEvent::Purged { path: p.clone() });
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if same_identity(item, &m) => {}
+            _ => continue,
+        }
+        let event = match remove_path(p) {
+            Ok(()) => {
+                total += bytes;
+                JournalEvent::Purged { path: p.clone() }
+            }
+            Err(e) => JournalEvent::Failed {
+                finding_id: item.finding_id.clone(),
+                error: format!("purge {}: {e}", p.display()),
+            },
+        };
+        if journal.record(&event).is_err() {
+            break;
         }
     }
     total

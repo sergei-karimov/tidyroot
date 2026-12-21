@@ -13,6 +13,12 @@ pub struct TrashedItem {
     pub original: PathBuf,
     pub in_trash: PathBuf,
     pub bytes: u64,
+    /// Identity (`st_dev`, `st_ino`) of `in_trash` right after trashing; purge
+    /// removes an item only if it still matches. `None` in older journals.
+    #[serde(default)]
+    pub dev: Option<u64>,
+    #[serde(default)]
+    pub ino: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

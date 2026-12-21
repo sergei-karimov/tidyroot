@@ -6,7 +6,7 @@ use crate::protected::is_protected;
 use crate::rules::{Kind, Rule};
 use crate::size::allocated_size;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Directory names referenced by `extensions.json`. Each element names its dir
 /// via `relativeLocation` or (older VS Code, forks) the last component of
@@ -25,6 +25,23 @@ fn referenced(dir: &Path) -> Option<HashSet<String>> {
             Some(Path::new(path).file_name()?.to_string_lossy().into_owned())
         })
         .collect()
+}
+
+/// True iff `path` is a real, non-hidden directory directly inside the rule's
+/// extensions dir that its readable manifest does not reference.
+pub fn owns_path(rule: &Rule, path: &Path, home: &Path) -> bool {
+    let Kind::VscodeObsolete { extensions_dir } = &rule.kind else {
+        return false;
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    !name.starts_with('.')
+        && !path.components().any(|c| c == Component::ParentDir)
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        && expand(extensions_dir, home).iter().any(|d| d == parent)
+        && referenced(parent).is_some_and(|r| !r.contains(name.as_ref()))
 }
 
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {

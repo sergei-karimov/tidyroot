@@ -251,6 +251,16 @@ pub fn block_for(status: &WorktreeStatus) -> Option<BlockReason> {
     }
 }
 
+/// True iff `path` is currently one of the linked worktrees of `repo` that the
+/// scan would offer (not main, bare, prunable or locked). Compared canonically.
+pub fn is_offered_worktree(env: &dyn Env, repo: &Path, path: &Path) -> bool {
+    let Ok(me) = path.canonicalize() else {
+        return false;
+    };
+    list_worktrees(env, repo)
+        .is_ok_and(|list| list.iter().any(|w| w.canonicalize().is_ok_and(|w| w == me)))
+}
+
 /// Linked worktrees of `repo` that may be offered: not main, bare, prunable or locked.
 fn list_worktrees(env: &dyn Env, repo: &Path) -> io::Result<Vec<PathBuf>> {
     let out = git(env, repo, &["worktree", "list", "--porcelain", "-z"])?;

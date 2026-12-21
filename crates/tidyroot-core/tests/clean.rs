@@ -1,14 +1,17 @@
 use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 use tidyroot_core::catalog::Catalog;
 use tidyroot_core::i18n::{Lang, Localized};
 use tidyroot_core::rules::{Category, Risk, parse_rules};
 use tidyroot_core::testenv::FakeEnv;
 use tidyroot_core::{
-    Action, BlockReason, CleanOptions, CleanReport, CmdOutput, Config, Finding, Journal, ScanCtx,
-    SkipReason, TrashedItem, allocated_size, clean, open_files, purge_trashed, revalidate,
-    scan_collect, trash_dir, trashed_in_session,
+    Action, BlockReason, CleanOptions, CleanReport, CmdOutput, Config, Env, Finding, Journal,
+    ProcessInfo, ScanCtx, SkipReason, TrashedItem, allocated_size, clean, open_files,
+    purge_trashed, revalidate, scan_collect, trash_dir, trashed_in_session,
 };
 
 // ---------- helpers ----------
@@ -51,9 +54,11 @@ fn out(success: bool, stdout: &str, stderr: &str) -> CmdOutput {
     }
 }
 
+const LSOF: &str = "/usr/sbin/lsof";
+
 /// A FakeEnv whose `lsof` reports no files under the test paths.
 fn env(home: &Path) -> FakeEnv {
-    FakeEnv::new(home).with_command("lsof", &[], out(true, "p1\nf3\nn/dev/null\n", ""))
+    FakeEnv::new(home).with_command(LSOF, &[], out(true, "p1\nf3\nn/dev/null\n", ""))
 }
 
 fn rules(src: &str) -> Catalog {
@@ -63,8 +68,8 @@ fn rules(src: &str) -> Catalog {
     }
 }
 
-/// A paths rule `id` over `path`, with extra rule keys.
-fn paths_rule(id: &str, path: &str, extra: &str) -> String {
+/// A rule `id` with extra rule keys and the given inline-table `kind`.
+fn rule_toml(id: &str, extra: &str, kind: &str) -> String {
     format!(
         r#"[[rule]]
 id = "{id}"
@@ -74,9 +79,36 @@ title = {{ en = "t" }}
 description = {{ en = "d" }}
 after_delete = {{ en = "a" }}
 {extra}
-kind = {{ type = "paths", paths = ["{path}"] }}
+kind = {kind}
 "#
     )
+}
+
+/// A paths rule `id` over `path`, with extra rule keys.
+fn paths_rule(id: &str, path: &str, extra: &str) -> String {
+    paths_rule_n(id, &[path], extra)
+}
+
+fn paths_rule_n(id: &str, paths: &[&str], extra: &str) -> String {
+    let list: Vec<String> = paths.iter().map(|p| format!("\"{p}\"")).collect();
+    rule_toml(
+        id,
+        extra,
+        &format!("{{ type = \"paths\", paths = [{}] }}", list.join(", ")),
+    )
+}
+
+fn docker_rule() -> String {
+    rule_toml("docker", "", r#"{ type = "docker" }"#)
+}
+
+const DOCKER_BUILD: [&str; 4] = ["builder", "prune", "-a", "-f"];
+
+fn docker_cmd() -> Action {
+    Action::Command {
+        program: "docker".into(),
+        args: DOCKER_BUILD.map(String::from).to_vec(),
+    }
 }
 
 fn blob(path: &Path, bytes: usize) {
@@ -311,7 +343,7 @@ fn partially_gone_trash_cleans_the_rest() {
     blob(&a, 4096);
     blob(&b, 4096);
     let expected = allocated_size(&b).bytes;
-    let cat = rules(&paths_rule("c", "~/a", ""));
+    let cat = rules(&paths_rule_n("c", &["~/a", "~/b"], ""));
     let f = finding("c:x", "c", trash_action(&[&a, &b]), 999_999);
     fs::remove_dir_all(&a).unwrap();
     let env = env(home.path());
@@ -402,7 +434,7 @@ fn open_file_under_path_blocks() {
     let target = home.path().join("tool");
     blob(&target, 4096);
     let lsof = format!("p42\nf3\nn{}/lib/x.dylib\n", target.display());
-    let env = FakeEnv::new(home.path()).with_command("lsof", &[], out(true, &lsof, ""));
+    let env = FakeEnv::new(home.path()).with_command(LSOF, &[], out(true, &lsof, ""));
     let cat = rules(&paths_rule("c", "~/tool", ""));
     let cfg = Config::default_for(home.path());
     let f = finding("c:tool", "c", trash_action(&[&target]), 4096);
@@ -421,7 +453,7 @@ fn open_file_reported_by_canonical_path_blocks() {
     blob(&target, 4096);
     let canon = target.canonicalize().unwrap();
     let lsof = format!("p7\nn{}/data\n", canon.display());
-    let env = FakeEnv::new(home.path()).with_command("lsof", &[], out(false, &lsof, "noise"));
+    let env = FakeEnv::new(home.path()).with_command(LSOF, &[], out(false, &lsof, "noise"));
     let cat = rules(&paths_rule("c", "~/tool", ""));
     let cfg = Config::default_for(home.path());
     let f = finding("c:tool", "c", trash_action(&[&target]), 4096);
@@ -441,7 +473,7 @@ fn open_file_reported_through_symlink_blocks() {
     let link = home.path().join("alias");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let lsof = format!("p9\nn{}/data\n", link.display());
-    let env = FakeEnv::new(home.path()).with_command("lsof", &[], out(true, &lsof, ""));
+    let env = FakeEnv::new(home.path()).with_command(LSOF, &[], out(true, &lsof, ""));
     let cat = rules(&paths_rule("c", "~/tool", ""));
     let cfg = Config::default_for(home.path());
     let f = finding("c:tool", "c", trash_action(&[&target]), 4096);
@@ -475,7 +507,7 @@ fn lsof_empty_output_blocks_trash() {
     let home = tempfile::tempdir().unwrap();
     let target = home.path().join("tool");
     blob(&target, 4096);
-    let env = FakeEnv::new(home.path()).with_command("lsof", &[], out(false, "", "denied"));
+    let env = FakeEnv::new(home.path()).with_command(LSOF, &[], out(false, "", "denied"));
     let cat = rules(&paths_rule("c", "~/tool", ""));
     let cfg = Config::default_for(home.path());
     let f = finding("c:tool", "c", trash_action(&[&target]), 4096);
@@ -491,7 +523,7 @@ fn lsof_empty_output_blocks_trash() {
 fn open_files_parses_lsof_output() {
     let home = tempfile::tempdir().unwrap();
     let env = FakeEnv::new(home.path()).with_command(
-        "lsof",
+        LSOF,
         &["-n", "-P", "-F", "pn"],
         out(
             false,
@@ -503,7 +535,7 @@ fn open_files_parses_lsof_output() {
         open_files(&env).unwrap(),
         vec![(10, PathBuf::from("/a/b")), (20, PathBuf::from("/c"))]
     );
-    let empty = FakeEnv::new(home.path()).with_command("lsof", &[], out(true, "  \n", ""));
+    let empty = FakeEnv::new(home.path()).with_command(LSOF, &[], out(true, "  \n", ""));
     assert!(open_files(&empty).is_err());
     assert!(open_files(&FakeEnv::new(home.path())).is_err());
 }
@@ -606,17 +638,9 @@ fn command_failure_reported() {
         &["builder", "prune"],
         out(false, "", "daemon down"),
     );
-    let cat = rules(&paths_rule("docker", "~/none", ""));
+    let cat = rules(&docker_rule());
     let cfg = Config::default_for(home.path());
-    let f = finding(
-        "docker:build-cache",
-        "docker",
-        Action::Command {
-            program: "docker".into(),
-            args: vec!["builder".into(), "prune".into(), "-a".into(), "-f".into()],
-        },
-        5000,
-    );
+    let f = finding("docker:build-cache", "docker", docker_cmd(), 5000);
     let r = run(&[f], &cat, &env, &cfg, false);
     assert_eq!(r.report.failed.len(), 1);
     assert_eq!(r.report.failed[0].0, "docker:build-cache");
@@ -633,11 +657,11 @@ fn command_success_frees_reported_bytes() {
         &["builder", "prune"],
         out(true, "ok", ""),
     );
-    let cat = rules(&paths_rule("docker", "~/none", ""));
+    let cat = rules(&docker_rule());
     let cfg = Config::default_for(home.path());
     let cmd = |p: &str| Action::Command {
         program: p.into(),
-        args: vec!["builder".into(), "prune".into()],
+        args: DOCKER_BUILD.map(String::from).to_vec(),
     };
     let fs_ = [
         finding("docker:a", "docker", cmd("docker"), 5000),
@@ -700,16 +724,16 @@ fn order_commands_then_worktrees_then_trash_largest_first() {
     let env = env(home.path())
         .with_which("docker")
         .with_command("docker", &[], out(true, "", ""));
-    let cat = rules(&paths_rule("c", "~/small", ""));
+    let cat = rules(&format!(
+        "{}{}",
+        paths_rule_n("c", &["~/small", "~/big"], ""),
+        docker_rule()
+    ));
     let cfg = Config::default_for(home.path());
-    let cmd = Action::Command {
-        program: "docker".into(),
-        args: vec![],
-    };
     let fs_ = [
         finding("small", "c", trash_action(&[&small]), 10),
         finding("big", "c", trash_action(&[&big]), 1000),
-        finding("cmd", "c", cmd, 1),
+        finding("cmd", "docker", docker_cmd(), 1),
     ];
     let mut order = Vec::new();
     let mut journal = Journal::create(&home.path().join("logs")).unwrap();
@@ -726,6 +750,7 @@ fn order_commands_then_worktrees_then_trash_largest_first() {
         &mut |f| order.push(f.id.clone()),
     );
     assert_eq!(order, ["cmd", "big", "small"]);
+    assert!(!small.exists() && !big.exists());
 }
 
 #[test]
@@ -737,7 +762,7 @@ fn permanent_option_deletes() {
     fs::write(&outside, "keep").unwrap();
     let link = home.path().join("link");
     std::os::unix::fs::symlink(&outside, &link).unwrap();
-    let cat = rules(&paths_rule("c", "~/tool", ""));
+    let cat = rules(&paths_rule_n("c", &["~/tool", "~/link"], ""));
     let env = env(home.path());
     let cfg = Config::default_for(home.path());
     let fs_ = [
@@ -822,11 +847,16 @@ fn purge_only_touches_own_trash_items() {
     let outside = tmp.path().join("outside");
     blob(&outside, 4096);
     let sneaky = root.join("..").join("outside");
-    let item = |p: &Path| TrashedItem {
-        finding_id: "f".into(),
-        original: PathBuf::from("/orig"),
-        in_trash: p.to_path_buf(),
-        bytes: 1,
+    let item = |p: &Path| {
+        let m = fs::symlink_metadata(p).ok();
+        TrashedItem {
+            finding_id: "f".into(),
+            original: PathBuf::from("/orig"),
+            in_trash: p.to_path_buf(),
+            bytes: 1,
+            dev: m.as_ref().map(|m| m.dev()),
+            ino: m.as_ref().map(|m| m.ino()),
+        }
     };
     let expected = allocated_size(&inside).bytes + allocated_size(&inside_link).bytes;
     let mut journal = Journal::create(&tmp.path().join("logs")).unwrap();
@@ -853,4 +883,455 @@ fn purge_only_touches_own_trash_items() {
     assert_eq!(freed, expected);
     let text = fs::read_to_string(journal.path()).unwrap();
     assert_eq!(text.matches(r#""event":"purged""#).count(), 2, "{text}");
+}
+
+#[test]
+fn purge_requires_matching_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Trash");
+    let (swapped, unknown) = (root.join("swapped"), root.join("unknown"));
+    blob(&swapped, 4096);
+    blob(&unknown, 4096);
+    let m = fs::symlink_metadata(&swapped).unwrap();
+    let item = |p: &Path, dev: Option<u64>, ino: Option<u64>| TrashedItem {
+        finding_id: "f".into(),
+        original: PathBuf::from("/orig"),
+        in_trash: p.to_path_buf(),
+        bytes: 1,
+        dev,
+        ino,
+    };
+    let mut journal = Journal::create(&tmp.path().join("logs")).unwrap();
+    let freed = purge_trashed(
+        &[
+            // Same name, different inode: not the item Tidyroot trashed.
+            item(&swapped, Some(m.dev()), Some(m.ino() + 1)),
+            // Older journal line without identity.
+            item(&unknown, None, None),
+        ],
+        &root,
+        &mut journal,
+    );
+    assert_eq!(freed, 0);
+    assert!(swapped.join("data").exists());
+    assert!(unknown.join("data").exists());
+}
+
+#[test]
+fn trashed_item_records_identity() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("tool");
+    blob(&target, 4096);
+    let cat = rules(&paths_rule("c", "~/tool", ""));
+    let env = env(home.path());
+    let cfg = Config::default_for(home.path());
+    let f = finding("c:tool", "c", trash_action(&[&target]), 4096);
+    let r = run(&[f], &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert_eq!(r.report.trashed.len(), 1);
+    let t = &r.report.trashed[0];
+    let m = fs::symlink_metadata(&t.in_trash).unwrap();
+    assert_eq!((t.dev, t.ino), (Some(m.dev()), Some(m.ino())));
+}
+
+#[test]
+fn main_worktree_as_path_is_rule_mismatch() {
+    let fx = git_setup();
+    let cat = rules(WT_RULE);
+    let env = env(fx.h());
+    let cfg = fx.config();
+    let f = finding(
+        "wt:repo",
+        "wt",
+        Action::Worktree {
+            repo: fx.repo.clone(),
+            path: fx.repo.clone(),
+        },
+        4096,
+    );
+    let r = run(&[f], &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::RuleMismatch)]
+    );
+    assert!(fx.repo.join(".git").is_dir());
+    assert!(r.report.trashed.is_empty());
+}
+
+#[test]
+fn worktree_under_wrong_rule_kind_is_rule_mismatch() {
+    let fx = git_setup();
+    let cat = rules(&paths_rule("c", "~/src/wt", ""));
+    let env = env(fx.h());
+    let cfg = fx.config();
+    let f = finding(
+        "c:wt",
+        "c",
+        Action::Worktree {
+            repo: fx.repo.clone(),
+            path: fx.wt.clone(),
+        },
+        4096,
+    );
+    let r = run(&[f], &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::RuleMismatch)]
+    );
+    assert!(fx.wt.exists());
+}
+
+#[test]
+fn worktree_locked_after_scan_is_blocked() {
+    let fx = git_setup();
+    let cat = rules(WT_RULE);
+    let env = env(fx.h());
+    let cfg = fx.config();
+    let findings = scan(&cat, &env, &cfg);
+    assert_eq!(findings.len(), 1);
+    git(
+        fx.h(),
+        &fx.repo,
+        &["worktree", "lock", fx.wt.to_str().unwrap()],
+    );
+    let r = run(&findings, &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::RuleMismatch)]
+    );
+    assert!(fx.wt.exists());
+}
+
+#[test]
+fn command_not_matching_rule_is_not_run() {
+    let home = tempfile::tempdir().unwrap();
+    let victim = home.path().join("victim");
+    blob(&victim, 4096);
+    let env = env(home.path())
+        .with_which("docker")
+        .with_which("rm")
+        .with_command("docker", &[], out(true, "", ""))
+        .with_command("rm", &[], out(true, "", ""));
+    let cat = rules(&format!(
+        "{}{}",
+        docker_rule(),
+        paths_rule("c", "~/victim", "")
+    ));
+    let cfg = Config::default_for(home.path());
+    let cmd = |program: &str, args: &[&str]| Action::Command {
+        program: program.into(),
+        args: args.iter().map(|a| a.to_string()).collect(),
+    };
+    let fs_ = [
+        finding(
+            "a",
+            "docker",
+            cmd("rm", &["-rf", victim.to_str().unwrap()]),
+            5,
+        ),
+        finding(
+            "b",
+            "docker",
+            cmd("docker", &["system", "prune", "-a", "-f"]),
+            4,
+        ),
+        finding("c", "c", docker_cmd(), 3),
+    ];
+    let r = run(&fs_, &cat, &env, &cfg, false);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::RuleMismatch); 3]
+    );
+    assert!(!r.journal.contains("command_run"), "{}", r.journal);
+    assert_eq!(r.report.freed_bytes, 0);
+}
+
+#[test]
+fn commands_of_each_strategy_are_accepted() {
+    let home = tempfile::tempdir().unwrap();
+    let env = env(home.path()).with_which("brew").with_which("ollama");
+    let cat = rules(&format!(
+        "{}{}",
+        rule_toml("brew", "", r#"{ type = "brew" }"#),
+        rule_toml("ollama", "", r#"{ type = "ollama" }"#)
+    ));
+    let cfg = Config::default_for(home.path());
+    let ctx = ScanCtx {
+        env: &env,
+        config: &cfg,
+    };
+    let check = |rule: &str, program: &str, args: &[&str]| {
+        let a = Action::Command {
+            program: program.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        };
+        revalidate(&finding("x", rule, a, 1), cat.get(rule).unwrap(), &ctx)
+    };
+    let mismatch = Err(SkipReason::Blocked(BlockReason::RuleMismatch));
+    assert_eq!(
+        check("brew", "brew", &["cleanup", "--prune=all", "-s"]),
+        Ok(())
+    );
+    assert_eq!(check("brew", "brew", &["uninstall", "git"]), mismatch);
+    assert_eq!(check("ollama", "ollama", &["rm", "llama3:8b"]), Ok(()));
+    assert_eq!(check("ollama", "ollama", &["rm", "-f"]), mismatch);
+    assert_eq!(check("ollama", "ollama", &["rm", ""]), mismatch);
+    assert_eq!(check("ollama", "ollama", &["rm", "a", "b"]), mismatch);
+    assert_eq!(
+        check("ollama", "brew", &["cleanup", "--prune=all", "-s"]),
+        mismatch
+    );
+}
+
+#[test]
+fn trash_path_outside_rule_scope_is_rule_mismatch() {
+    let home = tempfile::tempdir().unwrap();
+    let (a, b) = (home.path().join("a"), home.path().join("b"));
+    blob(&a, 4096);
+    blob(&b, 4096);
+    let cat = rules(&format!("{}{}", paths_rule("c", "~/a", ""), docker_rule()));
+    let env = env(home.path());
+    let cfg = Config::default_for(home.path());
+    let fs_ = [
+        finding("c:ab", "c", trash_action(&[&a, &b]), 2),
+        finding("docker:b", "docker", trash_action(&[&b]), 1),
+    ];
+    let r = run(&fs_, &cat, &env, &cfg, true);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::RuleMismatch); 2]
+    );
+    assert!(a.exists() && b.exists());
+}
+
+/// Delegates to `FakeEnv`, but creates `appear` when lsof runs, which happens
+/// inside revalidation, after the existing paths were vetted.
+struct AppearDuringCheck {
+    inner: FakeEnv,
+    appear: PathBuf,
+}
+
+impl Env for AppearDuringCheck {
+    fn home(&self) -> &Path {
+        self.inner.home()
+    }
+    fn which(&self, cmd: &str) -> Option<PathBuf> {
+        self.inner.which(cmd)
+    }
+    fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> io::Result<CmdOutput> {
+        if program == LSOF {
+            blob(&self.appear, 4096);
+        }
+        self.inner.run(program, args, cwd)
+    }
+    fn processes(&self) -> io::Result<Vec<ProcessInfo>> {
+        self.inner.processes()
+    }
+    fn app_last_used(&self, app: &Path) -> Option<SystemTime> {
+        self.inner.app_last_used(app)
+    }
+    fn now(&self) -> SystemTime {
+        self.inner.now()
+    }
+    fn applications_dirs(&self) -> Vec<PathBuf> {
+        self.inner.applications_dirs()
+    }
+}
+
+#[test]
+fn path_appearing_after_revalidation_is_untouched() {
+    let home = tempfile::tempdir().unwrap();
+    let (a, b) = (home.path().join("a"), home.path().join("b"));
+    blob(&a, 4096);
+    let env = AppearDuringCheck {
+        inner: env(home.path()),
+        appear: b.clone(),
+    };
+    let cat = rules(&paths_rule_n("c", &["~/a", "~/b"], ""));
+    let cfg = Config::default_for(home.path());
+    let f = finding("c:ab", "c", trash_action(&[&a, &b]), 1);
+    let mut journal = Journal::create(&home.path().join("logs")).unwrap();
+    let ctx = ScanCtx {
+        env: &env,
+        config: &cfg,
+    };
+    let r = clean(
+        &[f],
+        &cat,
+        &ctx,
+        &CleanOptions { permanent: true },
+        &mut journal,
+        &mut |_| {},
+    );
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    assert!(!a.exists());
+    assert!(
+        b.join("data").exists(),
+        "a path not vetted must not be touched"
+    );
+}
+
+/// `revalidate` of a one-path Trash finding under `rule`.
+fn check_path(
+    cat: &Catalog,
+    rule: &str,
+    env: &FakeEnv,
+    cfg: &Config,
+    p: &Path,
+) -> Result<(), SkipReason> {
+    let ctx = ScanCtx { env, config: cfg };
+    revalidate(
+        &finding("x", rule, trash_action(&[p]), 1),
+        cat.get(rule).unwrap(),
+        &ctx,
+    )
+}
+
+const MISMATCH: Result<(), SkipReason> = Err(SkipReason::Blocked(BlockReason::RuleMismatch));
+
+#[test]
+fn artifacts_scope() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let src = h.join("src");
+    let (p, q, other) = (src.join("p"), src.join("q"), h.join("other/p"));
+    for d in [&p, &other] {
+        fs::create_dir_all(d).unwrap();
+        fs::write(d.join("Cargo.toml"), "").unwrap();
+    }
+    for t in [
+        p.join("target"),
+        p.join("build"),
+        q.join("target"),
+        other.join("target"),
+    ] {
+        blob(&t, 4096);
+    }
+    let cat = rules(&rule_toml(
+        "art",
+        "",
+        r#"{ type = "project_artifacts", artifacts = [{ dir = "target", markers = ["Cargo.toml"] }] }"#,
+    ));
+    let env = env(h);
+    let cfg = Config {
+        project_roots: vec![src.clone()],
+        unused_app_days: 60,
+        permanent_delete: false,
+        language: None,
+    };
+    let c = |path: &Path| check_path(&cat, "art", &env, &cfg, path);
+    assert_eq!(c(&p.join("target")), Ok(()));
+    assert_eq!(c(&p.join("build")), MISMATCH, "not an artifact name");
+    assert_eq!(c(&q.join("target")), MISMATCH, "no marker");
+    assert_eq!(c(&other.join("target")), MISMATCH, "outside project roots");
+}
+
+#[test]
+fn versioned_scope() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let versions = h.join(".sdk/versions");
+    for v in ["1.0", "2.0"] {
+        blob(&versions.join(v), 4096);
+    }
+    std::os::unix::fs::symlink(versions.join("2.0"), h.join(".sdk/current")).unwrap();
+    blob(&h.join(".other/1.0"), 4096);
+    let cat = rules(&rule_toml(
+        "ver",
+        "",
+        r#"{ type = "versioned", parents = ["~/.sdk/versions"], keep = "current_symlink" }"#,
+    ));
+    let env = env(h);
+    let cfg = Config::default_for(h);
+    blob(&versions.join("1.0/inner"), 4096);
+    let c = |path: &Path| check_path(&cat, "ver", &env, &cfg, path);
+    assert_eq!(c(&versions.join("1.0")), Ok(()));
+    assert_eq!(c(&versions.join("2.0")), MISMATCH, "current version");
+    assert_eq!(
+        c(&versions.join("1.0/inner")),
+        MISMATCH,
+        "not a direct child"
+    );
+    assert_eq!(c(&h.join(".other/1.0")), MISMATCH, "other parent");
+}
+
+#[test]
+fn vscode_scope() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let ext = h.join(".vscode/extensions");
+    blob(&ext.join("used-1.0"), 4096);
+    blob(&ext.join("old-0.9"), 4096);
+    fs::write(
+        ext.join("extensions.json"),
+        r#"[{"relativeLocation":"used-1.0"}]"#,
+    )
+    .unwrap();
+    let cat = rules(&rule_toml(
+        "vsc",
+        "",
+        r#"{ type = "vscode_obsolete", extensions_dir = "~/.vscode/extensions" }"#,
+    ));
+    let env = env(h);
+    let cfg = Config::default_for(h);
+    let c = |path: &Path| check_path(&cat, "vsc", &env, &cfg, path);
+    assert_eq!(c(&ext.join("old-0.9")), Ok(()));
+    assert_eq!(c(&ext.join("used-1.0")), MISMATCH, "referenced");
+    assert_eq!(c(&ext.join("old-0.9/data")), MISMATCH, "not a direct child");
+}
+
+#[test]
+fn unused_apps_scope() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let apps = h.join("Applications");
+    for b in ["Foo.app", "Bar.app"] {
+        fs::create_dir_all(apps.join(b).join("Contents")).unwrap();
+        fs::write(apps.join(b).join("Contents/Info.plist"), "").unwrap();
+    }
+    blob(&h.join("Library/Foo/cache"), 4096);
+    blob(&h.join("Library/Bar"), 4096);
+    let cat = rules(&rule_toml(
+        "apps",
+        "",
+        r#"{ type = "unused_apps", apps = [{ name = "Foo", bundle = "Foo.app", leftovers = ["~/Library/Foo"] }] }"#,
+    ));
+    let env = env(h).with_applications_dir(&apps);
+    let cfg = Config::default_for(h);
+    let c = |path: &Path| check_path(&cat, "apps", &env, &cfg, path);
+    assert_eq!(c(&apps.join("Foo.app")), Ok(()));
+    assert_eq!(c(&h.join("Library/Foo")), Ok(()));
+    assert_eq!(c(&h.join("Library/Foo/cache")), Ok(()));
+    assert_eq!(c(&apps.join("Bar.app")), MISMATCH, "other bundle");
+    assert_eq!(c(&h.join("Library/Bar")), MISMATCH, "other leftover");
+}
+
+#[test]
+fn purge_failure_is_journaled() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Trash");
+    let stuck = root.join("stuck");
+    fs::create_dir_all(&stuck).unwrap();
+    fs::write(stuck.join("data"), "x").unwrap();
+    let m = fs::symlink_metadata(&stuck).unwrap();
+    let item = TrashedItem {
+        finding_id: "f".into(),
+        original: PathBuf::from("/orig"),
+        in_trash: stuck.clone(),
+        bytes: 1,
+        dev: Some(m.dev()),
+        ino: Some(m.ino()),
+    };
+    let mut journal = Journal::create(&tmp.path().join("logs")).unwrap();
+    // A read-only dir: its entries cannot be removed.
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
+    let freed = purge_trashed(&[item], &root, &mut journal);
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(freed, 0);
+    let text = fs::read_to_string(journal.path()).unwrap();
+    assert!(text.contains(r#""event":"failed""#), "{text}");
 }

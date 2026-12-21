@@ -9,7 +9,7 @@ use regex::Regex;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 /// Compares leading numeric version prefixes segment by segment (missing = 0).
@@ -58,6 +58,42 @@ fn newest(children: &[Child]) -> usize {
                 .then(children[i].name.cmp(&children[j].name))
         })
         .unwrap_or(0)
+}
+
+/// True iff `path` is a real directory directly inside one of the rule's
+/// parents, matching `group_by` when set, and not the `current` version.
+pub fn owns_path(rule: &Rule, path: &Path, home: &Path) -> bool {
+    let Kind::Versioned {
+        parents,
+        keep,
+        group_by,
+    } = &rule.kind
+    else {
+        return false;
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    if path.components().any(|c| c == Component::ParentDir)
+        || !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        || !parents
+            .iter()
+            .any(|p| expand(p, home).iter().any(|e| e == parent))
+    {
+        return false;
+    }
+    let grouped = match group_by.as_deref().map(Regex::new) {
+        Some(Ok(re)) => re.is_match(&name.to_string_lossy()),
+        Some(Err(_)) => false,
+        None => true,
+    };
+    let is_current = *keep == Keep::CurrentSymlink
+        && parent
+            .parent()
+            .and_then(|p| std::fs::canonicalize(p.join("current")).ok())
+            .zip(std::fs::canonicalize(path).ok())
+            .is_some_and(|(cur, me)| cur.starts_with(me));
+    grouped && !is_current
 }
 
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {

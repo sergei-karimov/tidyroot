@@ -15,6 +15,18 @@ fn parse_row(line: &str) -> Option<(String, u64)> {
     Some((cols[0].to_string(), bytes))
 }
 
+/// A name `parse_row` could yield that `ollama rm` cannot read as an option.
+fn is_model_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// True iff `program args` is `ollama rm <model>` as this strategy emits it.
+pub fn is_own_command(program: &str, args: &[String]) -> bool {
+    matches!(args, [rm, name] if program == "ollama" && rm == "rm" && is_model_name(name))
+}
+
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
     let Some(o) = ctx
         .env
@@ -34,6 +46,9 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         return;
     };
     for (name, bytes) in o.stdout.lines().filter_map(parse_row) {
+        if !is_model_name(&name) {
+            continue;
+        }
         out(ScanEvent::Finding(Finding {
             id: format!("{}:{name}", rule.id),
             rule_id: rule.id.clone(),

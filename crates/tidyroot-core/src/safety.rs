@@ -6,7 +6,10 @@ use crate::i18n::Lang;
 use crate::paths::{canonicalize_lenient, expand};
 use crate::protected::{is_deletable_app_bundle, is_protected};
 use crate::rules::Rule;
-use crate::strategies::worktrees::{block_for, worktree_status};
+use crate::strategies::{
+    self,
+    worktrees::{block_for, worktree_status},
+};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io;
@@ -66,13 +69,16 @@ impl SkipReason {
     }
 }
 
-/// Files open by running processes, from one `lsof -n -P -F pn` call.
+/// Absolute, so a PATH without `/usr/sbin` (GUI launches) cannot hide it.
+const LSOF: &str = "/usr/sbin/lsof";
+
+/// Files open by running processes, from one `/usr/sbin/lsof -n -P -F pn` call.
 ///
 /// Only absolute `n` paths are kept. A non-zero exit with output is normal for
 /// lsof (permission noise); a spawn failure, empty output or a malformed record
 /// is an error, so callers fail closed.
 pub fn open_files(env: &dyn Env) -> io::Result<Vec<(u32, PathBuf)>> {
-    let out = env.run("lsof", &["-n", "-P", "-F", "pn"], None)?;
+    let out = env.run(LSOF, &["-n", "-P", "-F", "pn"], None)?;
     if out.stdout.trim().is_empty() {
         return Err(io::Error::other(format!(
             "lsof produced no output: {}",
@@ -158,17 +164,19 @@ pub(crate) fn existing_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// Re-checks `f` against the live system immediately before its action.
 /// Reads the process and open-file lists itself; `clean` shares one read per call.
 pub fn revalidate(f: &Finding, rule: &Rule, ctx: &ScanCtx) -> Result<(), SkipReason> {
-    revalidate_in(f, rule, ctx, &LiveState::new(ctx.env))
+    revalidate_in(f, rule, ctx, &LiveState::new(ctx.env)).map(|_| ())
 }
 
-/// First failing check wins: process list, existence, protection, worktree
-/// state, running apps / in-use executables, open files.
+/// First failing check wins: process list, existence, binding of the action to
+/// its rule, protection, worktree state, running apps / in-use executables,
+/// open files. On success returns the vetted paths to act on (empty for a
+/// Command); the caller must act on exactly these and nothing else.
 pub(crate) fn revalidate_in(
     f: &Finding,
     rule: &Rule,
     ctx: &ScanCtx,
     live: &LiveState,
-) -> Result<(), SkipReason> {
+) -> Result<Vec<PathBuf>, SkipReason> {
     let env = ctx.env;
     let home = env.home();
     let blocked = |b: BlockReason| Err(SkipReason::Blocked(b));
@@ -180,6 +188,9 @@ pub(crate) fn revalidate_in(
             let existing = existing_paths(paths);
             if existing.is_empty() {
                 return Err(SkipReason::Gone);
+            }
+            if !existing.iter().all(|p| strategies::owns_path(rule, p, ctx)) {
+                return blocked(BlockReason::RuleMismatch);
             }
             let apps = env.applications_dirs();
             if existing
@@ -193,6 +204,9 @@ pub(crate) fn revalidate_in(
         Action::Worktree { repo, path } => {
             if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
                 return Err(SkipReason::Gone);
+            }
+            if !strategies::owns_worktree(rule, repo, path, ctx) {
+                return blocked(BlockReason::RuleMismatch);
             }
             if is_protected(path, home) {
                 return blocked(BlockReason::Protected);
@@ -208,11 +222,17 @@ pub(crate) fn revalidate_in(
             }
             vec![path.clone()]
         }
-        Action::Command { program, .. } => {
+        Action::Command { program, args } => {
             if env.which(program).is_none() {
                 return Err(SkipReason::Gone);
             }
-            return running_app_block(rule, procs, home).map_or(Ok(()), blocked);
+            if !strategies::owns_command(rule, program, args) {
+                return blocked(BlockReason::RuleMismatch);
+            }
+            return match running_app_block(rule, procs, home) {
+                Some(b) => blocked(b),
+                None => Ok(Vec::new()),
+            };
         }
     };
     if let Some(b) = running_app_block(rule, procs, home).or_else(|| in_use_block(&targets, procs))
@@ -220,7 +240,10 @@ pub(crate) fn revalidate_in(
         return blocked(b);
     }
     match live.open() {
-        Ok(open) => open_file_block(&targets, open).map_or(Ok(()), blocked),
+        Ok(open) => match open_file_block(&targets, open) {
+            Some(b) => blocked(b),
+            None => Ok(targets),
+        },
         Err(_) => blocked(BlockReason::ProcessCheckUnavailable),
     }
 }

@@ -8,7 +8,7 @@ use glob::Pattern;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const MAX_DEPTH: usize = 8;
 
@@ -18,6 +18,38 @@ struct Walk<'a> {
     specs: Vec<(&'a ArtifactSpec, Vec<Pattern>)>,
     seen: HashSet<PathBuf>,
     out: &'a mut dyn FnMut(ScanEvent),
+}
+
+/// True iff `path` is a real directory named like one of the rule's artifacts,
+/// inside a project root, next to one of that artifact's markers.
+pub fn owns_path(rule: &Rule, path: &Path, project_roots: &[PathBuf]) -> bool {
+    let Kind::ProjectArtifacts { artifacts } = &rule.kind else {
+        return false;
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return false;
+    };
+    if path.components().any(|c| c == Component::ParentDir)
+        || !project_roots.iter().any(|r| parent.starts_with(r))
+        || !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+    {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    let siblings: Vec<String> = rd
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .collect();
+    artifacts.iter().any(|s| {
+        s.dir == name
+            && s.markers
+                .iter()
+                .filter_map(|m| Pattern::new(m).ok())
+                .any(|p| siblings.iter().any(|n| p.matches(n)))
+    })
 }
 
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {

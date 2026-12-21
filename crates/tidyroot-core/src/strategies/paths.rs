@@ -6,6 +6,17 @@ use crate::protected::is_protected;
 use crate::rules::{Kind, Rule};
 use crate::size::allocated_size;
 use std::io::ErrorKind;
+use std::path::Path;
+
+/// True iff `path` is one of the rule's expanded paths.
+pub fn owns_path(rule: &Rule, path: &Path, home: &Path) -> bool {
+    let Kind::Paths { paths } = &rule.kind else {
+        return false;
+    };
+    paths
+        .iter()
+        .any(|p| expand(p, home).iter().any(|e| e == path))
+}
 
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
     let Kind::Paths { paths } = &rule.kind else {

@@ -10,6 +10,39 @@ pub mod worktrees;
 
 use crate::finding::{ScanCtx, ScanEvent};
 use crate::rules::{Kind, Rule};
+use std::path::Path;
+
+/// True iff the strategy of `rule.kind` could have emitted `program args`.
+pub fn owns_command(rule: &Rule, program: &str, args: &[String]) -> bool {
+    match rule.kind {
+        Kind::Docker => docker::is_own_command(program, args),
+        Kind::Brew => brew::is_own_command(program, args),
+        Kind::Ollama => ollama::is_own_command(program, args),
+        _ => false,
+    }
+}
+
+/// True iff the strategy of `rule.kind` could have offered `path` for the Trash now.
+pub fn owns_path(rule: &Rule, path: &Path, ctx: &ScanCtx) -> bool {
+    let home = ctx.env.home();
+    match rule.kind {
+        Kind::Paths { .. } => paths::owns_path(rule, path, home),
+        Kind::ProjectArtifacts { .. } => {
+            artifacts::owns_path(rule, path, &ctx.config.project_roots)
+        }
+        Kind::Versioned { .. } => versioned::owns_path(rule, path, home),
+        Kind::VscodeObsolete { .. } => vscode::owns_path(rule, path, home),
+        Kind::UnusedApps { .. } => {
+            unused_apps::owns_path(rule, path, home, &ctx.env.applications_dirs())
+        }
+        Kind::GitWorktrees | Kind::Docker | Kind::Brew | Kind::Ollama => false,
+    }
+}
+
+/// True iff `rule` is the worktrees rule and `path` is an offerable linked worktree of `repo`.
+pub fn owns_worktree(rule: &Rule, repo: &Path, path: &Path, ctx: &ScanCtx) -> bool {
+    matches!(rule.kind, Kind::GitWorktrees) && worktrees::is_offered_worktree(ctx.env, repo, path)
+}
 
 /// Runs the strategy matching `rule.kind`.
 pub fn run(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {

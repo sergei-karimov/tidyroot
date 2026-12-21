@@ -40,6 +40,8 @@ fn item(id: &str) -> TrashedItem {
         original: PathBuf::from("/tmp/x"),
         in_trash: PathBuf::from("/tmp/trash/x"),
         bytes: 42,
+        dev: Some(1),
+        ino: Some(2),
     }
 }
 
@@ -245,4 +247,19 @@ fn trash_dangling_symlink_moves_link() {
     guard.set(&res);
     assert!(fs::symlink_metadata(&link).is_err());
     assert!(fs::symlink_metadata(&res).unwrap().file_type().is_symlink());
+}
+
+#[test]
+fn trashed_line_without_identity_still_parses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("session-20261221-120000.jsonl");
+    fs::write(
+        &p,
+        r#"{"ts":"2026-12-21T12:00:00Z","event":"trashed","finding_id":"a","original":"/o","in_trash":"/t","bytes":1}
+"#,
+    )
+    .unwrap();
+    let items = trashed_in_session(&p).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!((items[0].dev, items[0].ino), (None, None));
 }

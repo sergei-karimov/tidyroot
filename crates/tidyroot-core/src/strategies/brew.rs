@@ -6,6 +6,17 @@ use crate::rules::{Risk, Rule};
 use crate::size::allocated_size;
 use std::path::PathBuf;
 
+const CLEANUP_ARGS: [&str; 3] = ["cleanup", "--prune=all", "-s"];
+
+/// True iff `program args` is the cleanup command this strategy emits.
+pub fn is_own_command(program: &str, args: &[String]) -> bool {
+    program == "brew"
+        && CLEANUP_ARGS
+            .iter()
+            .copied()
+            .eq(args.iter().map(String::as_str))
+}
+
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
     let Some(o) = ctx
         .env
@@ -41,7 +52,7 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         blocked: None,
         action: Action::Command {
             program: "brew".into(),
-            args: ["cleanup", "--prune=all", "-s"].map(String::from).to_vec(),
+            args: CLEANUP_ARGS.map(String::from).to_vec(),
         },
         last_modified: std::fs::metadata(&path)
             .ok()
