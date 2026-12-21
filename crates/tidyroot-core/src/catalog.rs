@@ -1,5 +1,6 @@
 use crate::rules::{Rule, parse_rules};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 const BUILTIN: &[&str] = &[include_str!("../rules/example.toml")];
@@ -29,13 +30,26 @@ impl Catalog {
     /// Built-ins plus `*.toml` files from `user_dir` (sorted by name); same id replaces.
     pub fn load(user_dir: &Path) -> Catalog {
         let mut catalog = Catalog::builtin();
-        let Ok(entries) = fs::read_dir(user_dir) else {
-            return catalog;
+        let entries = match fs::read_dir(user_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return catalog,
+            Err(e) => {
+                catalog
+                    .warnings
+                    .push(format!("{}: {e}", user_dir.display()));
+                return catalog;
+            }
         };
-        let mut files: Vec<_> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
-            .collect();
+        let mut files = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(e) if e.path().extension().is_some_and(|x| x == "toml") => files.push(e.path()),
+                Ok(_) => {}
+                Err(e) => catalog
+                    .warnings
+                    .push(format!("{}: {e}", user_dir.display())),
+            }
+        }
         files.sort();
         for path in files {
             let name = path.file_name().unwrap_or_default().to_string_lossy();

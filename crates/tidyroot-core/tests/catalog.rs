@@ -61,3 +61,102 @@ fn missing_user_dir_is_fine() {
     assert_eq!(c.rules.len(), Catalog::builtin().rules.len());
     assert!(c.warnings.is_empty());
 }
+
+const HEAD: &str = "[[rule]]\nid = \"{ID}\"\ncategory = \"projects\"\nrisk = \"green\"\ntitle = { en = \"t\" }\ndescription = { en = \"d\" }\nafter_delete = { en = \"a\" }\n";
+
+fn rule(id: &str, extra: &str, kind: &str) -> String {
+    format!("{}{extra}\n[rule.kind]\n{kind}\n", HEAD.replace("{ID}", id))
+}
+
+#[test]
+fn new_user_rule_is_appended() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.toml"),
+        rule("brand-new", "", "type = \"docker\""),
+    )
+    .unwrap();
+    let c = Catalog::load(dir.path());
+    assert_eq!(c.rules.len(), Catalog::builtin().rules.len() + 1);
+    assert_eq!(c.rules.last().unwrap().id, "brand-new");
+}
+
+#[test]
+fn user_files_apply_in_sorted_order_last_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let second = rule("dup", "", "type = \"brew\"").replace("\"t\"", "\"second\"");
+    fs::write(dir.path().join("b.toml"), second).unwrap();
+    fs::write(
+        dir.path().join("a.toml"),
+        rule("dup", "", "type = \"docker\""),
+    )
+    .unwrap();
+    let c = Catalog::load(dir.path());
+    assert_eq!(c.get("dup").unwrap().title.en, "second");
+    assert_eq!(c.rules.iter().filter(|r| r.id == "dup").count(), 1);
+}
+
+#[test]
+fn unit_kinds_parse() {
+    for (t, k) in [
+        ("docker", Kind::Docker),
+        ("brew", Kind::Brew),
+        ("ollama", Kind::Ollama),
+        ("git_worktrees", Kind::GitWorktrees),
+    ] {
+        let r = parse_rules(&rule("u", "", &format!("type = \"{t}\""))).unwrap();
+        assert_eq!(r[0].kind, k);
+    }
+}
+
+#[test]
+fn unknown_kind_type_is_rejected() {
+    assert!(parse_rules(&rule("u", "", "type = \"nope\"")).is_err());
+}
+
+#[test]
+fn unknown_kind_field_is_rejected() {
+    assert!(parse_rules(&rule("u", "", "type = \"paths\"\npaths = []\npathz = []")).is_err());
+    assert!(parse_rules(&rule("u", "", "type = \"docker\"\nextra = 1")).is_err());
+}
+
+#[test]
+fn unknown_rule_field_is_rejected() {
+    assert!(parse_rules(&rule("u", "runing_apps = [\"x\"]", "type = \"docker\"")).is_err());
+    assert!(
+        parse_rules(&rule(
+            "u",
+            "detect = { pathz = [\"x\"] }",
+            "type = \"docker\""
+        ))
+        .is_err()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("typo.toml"),
+        rule("u", "runing_apps = [\"x\"]", "type = \"docker\""),
+    )
+    .unwrap();
+    let c = Catalog::load(dir.path());
+    assert_eq!(c.warnings.len(), 1);
+    assert!(c.warnings[0].contains("typo.toml"));
+}
+
+#[test]
+fn unknown_spec_fields_are_rejected() {
+    let a = "type = \"project_artifacts\"\n[[rule.kind.artifacts]]\ndir = \"d\"\nmarkers = []\nmarkerz = []";
+    assert!(parse_rules(&rule("u", "", a)).is_err());
+    let b = "type = \"unused_apps\"\n[[rule.kind.apps]]\nname = \"n\"\nbundle = \"N.app\"\nleftovers = []\nbogus = 1";
+    assert!(parse_rules(&rule("u", "", b)).is_err());
+}
+
+#[test]
+fn unreadable_user_dir_warns_but_missing_is_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("not-a-dir");
+    fs::write(&file, "x").unwrap();
+    let c = Catalog::load(&file);
+    assert_eq!(c.warnings.len(), 1);
+    assert!(c.warnings[0].contains("not-a-dir"));
+    assert_eq!(c.rules.len(), Catalog::builtin().rules.len());
+}

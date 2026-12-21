@@ -22,6 +22,7 @@ pub enum Risk {
 
 /// Installed if any entry matches; all empty means always installed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Detect {
     #[serde(default)]
     pub paths: Vec<String>,
@@ -32,6 +33,7 @@ pub struct Detect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppSpec {
     pub name: String,
     /// Bundle directory name, e.g. `GoLand.app`.
@@ -40,6 +42,7 @@ pub struct AppSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactSpec {
     pub dir: String,
     /// File-name globs checked in the artifact's parent dir.
@@ -54,7 +57,7 @@ pub enum Keep {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", from = "KindRepr")]
 pub enum Kind {
     Paths {
         paths: Vec<String>,
@@ -80,7 +83,60 @@ pub enum Kind {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum KindRepr {
+    Paths {
+        paths: Vec<String>,
+    },
+    ProjectArtifacts {
+        artifacts: Vec<ArtifactSpec>,
+    },
+    Versioned {
+        parents: Vec<String>,
+        keep: Keep,
+        #[serde(default)]
+        group_by: Option<String>,
+    },
+    GitWorktrees {},
+    Docker {},
+    Brew {},
+    Ollama {},
+    VscodeObsolete {
+        extensions_dir: String,
+    },
+    UnusedApps {
+        apps: Vec<AppSpec>,
+    },
+}
+
+// Unit variants are mirrored as empty struct variants so `deny_unknown_fields` applies to them.
+impl From<KindRepr> for Kind {
+    fn from(r: KindRepr) -> Kind {
+        match r {
+            KindRepr::Paths { paths } => Kind::Paths { paths },
+            KindRepr::ProjectArtifacts { artifacts } => Kind::ProjectArtifacts { artifacts },
+            KindRepr::Versioned {
+                parents,
+                keep,
+                group_by,
+            } => Kind::Versioned {
+                parents,
+                keep,
+                group_by,
+            },
+            KindRepr::GitWorktrees {} => Kind::GitWorktrees,
+            KindRepr::Docker {} => Kind::Docker,
+            KindRepr::Brew {} => Kind::Brew,
+            KindRepr::Ollama {} => Kind::Ollama,
+            KindRepr::VscodeObsolete { extensions_dir } => Kind::VscodeObsolete { extensions_dir },
+            KindRepr::UnusedApps { apps } => Kind::UnusedApps { apps },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub id: String,
     pub category: Category,
@@ -99,6 +155,7 @@ pub struct Rule {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RuleFile {
     #[serde(default)]
     rule: Vec<Rule>,
