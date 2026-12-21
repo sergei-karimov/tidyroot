@@ -12,6 +12,7 @@ pub struct FakeEnv {
     commands: Vec<(String, Vec<String>, CmdOutput)>,
     whiches: Vec<String>,
     processes: Mutex<Vec<ProcessInfo>>,
+    process_error: bool,
     last_used: Vec<(PathBuf, SystemTime)>,
     now: Option<SystemTime>,
     applications_dirs: Vec<PathBuf>,
@@ -24,6 +25,7 @@ impl FakeEnv {
             commands: Vec::new(),
             whiches: Vec::new(),
             processes: Mutex::new(Vec::new()),
+            process_error: false,
             last_used: Vec::new(),
             now: None,
             applications_dirs: Vec::new(),
@@ -48,6 +50,12 @@ impl FakeEnv {
 
     pub fn with_process(self, exe: impl Into<PathBuf>) -> Self {
         self.add_process(exe);
+        self
+    }
+
+    /// Makes `processes()` fail, to test fail-closed behavior.
+    pub fn with_process_error(mut self) -> Self {
+        self.process_error = true;
         self
     }
 
@@ -97,7 +105,9 @@ impl Env for FakeEnv {
         }
         if program == "git" {
             let mut cmd = Command::new("git");
-            cmd.args(args);
+            cmd.args(args)
+                .env("GIT_CONFIG_GLOBAL", self.home.join(".gitconfig"))
+                .env("GIT_CONFIG_NOSYSTEM", "1");
             if let Some(cwd) = cwd {
                 cmd.current_dir(cwd);
             }
@@ -109,8 +119,11 @@ impl Env for FakeEnv {
         ))
     }
 
-    fn processes(&self) -> Vec<ProcessInfo> {
-        self.processes.lock().unwrap().clone()
+    fn processes(&self) -> io::Result<Vec<ProcessInfo>> {
+        if self.process_error {
+            return Err(io::Error::other("FakeEnv: process list unavailable"));
+        }
+        Ok(self.processes.lock().unwrap().clone())
     }
 
     fn app_last_used(&self, app: &Path) -> Option<SystemTime> {

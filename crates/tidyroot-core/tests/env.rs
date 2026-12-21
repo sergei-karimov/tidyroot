@@ -96,9 +96,9 @@ fn fake_env_data() {
     );
     assert_eq!(e.which("zzz"), None);
     assert!(e.which("git").is_some());
-    assert_eq!(e.processes().len(), 1);
+    assert_eq!(e.processes().unwrap().len(), 1);
     e.add_process("/x/y");
-    assert_eq!(e.processes().len(), 2);
+    assert_eq!(e.processes().unwrap().len(), 2);
     assert_eq!(e.app_last_used(Path::new("/Applications/A.app")), Some(t));
     assert_eq!(e.app_last_used(Path::new("/Applications/B.app")), None);
     assert_eq!(e.now(), t);
@@ -119,4 +119,55 @@ fn fake_env_is_send_sync() {
 fn system_env_runs_echo() {
     let e = SystemEnv::new();
     assert_eq!(e.run("echo", &["hi"], None).unwrap().stdout.trim(), "hi");
+}
+
+#[test]
+fn fake_env_process_error() {
+    let e = FakeEnv::new(Path::new("/h"))
+        .with_process("/a")
+        .with_process_error();
+    assert!(e.processes().is_err());
+}
+
+#[test]
+fn system_env_lists_processes() {
+    let procs = SystemEnv::new().processes().unwrap();
+    assert!(procs.iter().any(|p| p.pid == std::process::id()));
+}
+
+fn git_ok(e: &FakeEnv, args: &[&str], cwd: &Path) -> String {
+    let out = e.run("git", args, Some(cwd)).unwrap();
+    assert!(out.success, "git {args:?} failed: {}", out.stderr);
+    out.stdout
+}
+
+#[test]
+fn git_passthrough_honors_cwd() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let e = FakeEnv::new(home.path());
+    git_ok(&e, &["init", "-q"], repo.path());
+    let top = git_ok(&e, &["rev-parse", "--show-toplevel"], repo.path());
+    assert_eq!(
+        std::fs::canonicalize(top.trim()).unwrap(),
+        std::fs::canonicalize(repo.path()).unwrap()
+    );
+}
+
+#[test]
+fn git_passthrough_ignores_user_config() {
+    let home = tempfile::tempdir().unwrap();
+    let e = FakeEnv::new(home.path());
+    std::fs::write(
+        home.path().join(".gitconfig"),
+        "[user]\n\tname = Fake Home\n",
+    )
+    .unwrap();
+    let name = git_ok(&e, &["config", "user.name"], home.path());
+    assert_eq!(name.trim(), "Fake Home");
+    // real global config must not leak: an unset key stays unset
+    let out = e
+        .run("git", &["config", "--global", "--list"], Some(home.path()))
+        .unwrap();
+    assert_eq!(out.stdout.trim(), "user.name=Fake Home");
 }

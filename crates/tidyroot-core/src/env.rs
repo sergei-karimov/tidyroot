@@ -23,7 +23,8 @@ pub trait Env: Send + Sync {
     fn home(&self) -> &Path;
     fn which(&self, cmd: &str) -> Option<PathBuf>;
     fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> io::Result<CmdOutput>;
-    fn processes(&self) -> Vec<ProcessInfo>;
+    /// Errors when the process list cannot be enumerated; callers must fail closed.
+    fn processes(&self) -> io::Result<Vec<ProcessInfo>>;
     fn app_last_used(&self, app: &Path) -> Option<SystemTime>;
     fn now(&self) -> SystemTime;
     fn applications_dirs(&self) -> Vec<PathBuf>;
@@ -106,25 +107,40 @@ impl Env for SystemEnv {
         run_command(cmd)
     }
 
-    fn processes(&self) -> Vec<ProcessInfo> {
+    fn processes(&self) -> io::Result<Vec<ProcessInfo>> {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-        let Ok(mut sys) = System::new() else {
-            return Vec::new();
-        };
+        let mut sys = System::new().map_err(|e| io::Error::other(e.to_string()))?;
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+            ProcessRefreshKind::nothing()
+                .with_exe(UpdateKind::Always)
+                .with_cmd(UpdateKind::Always),
         );
-        sys.processes()
+        let procs: Vec<ProcessInfo> = sys
+            .processes()
             .iter()
             .filter_map(|(pid, p)| {
+                let exe = match p.exe() {
+                    Some(e) => e.to_path_buf(),
+                    None => {
+                        let first = Path::new(p.cmd().first()?);
+                        if !first.is_absolute() {
+                            return None;
+                        }
+                        first.to_path_buf()
+                    }
+                };
                 Some(ProcessInfo {
                     pid: pid.as_u32(),
-                    exe: p.exe()?.to_path_buf(),
+                    exe,
                 })
             })
-            .collect()
+            .collect();
+        if procs.is_empty() {
+            return Err(io::Error::other("process list is empty"));
+        }
+        Ok(procs)
     }
 
     fn app_last_used(&self, app: &Path) -> Option<SystemTime> {
