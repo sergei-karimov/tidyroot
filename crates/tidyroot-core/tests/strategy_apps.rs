@@ -64,7 +64,7 @@ const MANIFEST: &str = r#"[{"relativeLocation":"a-2.0"},{"relativeLocation":"b-1
 const VS: &str = r#"type = "vscode_obsolete", extensions_dir = "~/.vscode/extensions""#;
 
 #[test]
-fn vscode_stale_versions() {
+fn vscode_stale_versions_listed_in_obsolete_and_unreferenced() {
     let (home, env) = vscode_setup(Some(MANIFEST), Some(r#"{"a-1.0":true}"#));
     let found = run(vscode::scan, &rule(VS), &env);
     assert_eq!(found.len(), 1);
@@ -92,7 +92,7 @@ fn vscode_unreferenced_dir_is_stale_without_obsolete_file() {
 }
 
 #[test]
-fn vscode_never_trashes_referenced() {
+fn vscode_never_trashes_referenced_even_if_obsolete() {
     let (_h, env) = vscode_setup(Some(MANIFEST), Some(r#"{"b-1.0":true,"a-1.0":true}"#));
     let found = run(vscode::scan, &rule(VS), &env);
     assert_eq!(found[0].detail, vec!["a-1.0".to_string()]);
@@ -127,6 +127,8 @@ fn app_setup(last_used_days: Option<u64>) -> (tempfile::TempDir, tempfile::TempD
     let apps = tempfile::tempdir().unwrap();
     let app = apps.path().join("GoLand.app");
     mkext(apps.path(), "GoLand.app");
+    fs::create_dir_all(app.join("Contents")).unwrap();
+    fs::write(app.join("Contents/Info.plist"), "x").unwrap();
     let log = home.path().join("Library/Logs/JetBrains/GoLand2024");
     fs::create_dir_all(&log).unwrap();
     fs::write(log.join("idea.log"), vec![1u8; 64 * 1024]).unwrap();
@@ -192,5 +194,97 @@ fn app_in_unwritable_dir_is_blocked() {
     fs::set_permissions(apps.path(), fs::Permissions::from_mode(0o555)).unwrap();
     let found = run(unused_apps::scan, &rule(APP_RULE), &env);
     fs::set_permissions(apps.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(found[0].blocked, Some(BlockReason::NotWritable));
+}
+
+#[test]
+fn vscode_location_only_manifest_keeps_referenced() {
+    let (_h, env) = vscode_setup(
+        Some(
+            r#"[{"location":{"path":"/x/.vscode/extensions/a-2.0"}},{"relativeLocation":"b-1.0"}]"#,
+        ),
+        None,
+    );
+    let found = run(vscode::scan, &rule(VS), &env);
+    assert_eq!(found[0].detail, vec!["a-1.0".to_string()]);
+}
+
+#[test]
+fn vscode_element_without_location_no_finding() {
+    let (_h, env) = vscode_setup(Some(r#"[{"relativeLocation":"a-2.0"},{"id":"x"}]"#), None);
+    assert!(run(vscode::scan, &rule(VS), &env).is_empty());
+}
+
+#[test]
+fn app_at_exact_threshold_is_not_unused() {
+    let (_h, _a, env) = app_setup(Some(60));
+    assert!(run(unused_apps::scan, &rule(APP_RULE), &env).is_empty());
+    let (_h, _a, env) = app_setup(Some(61));
+    assert_eq!(run(unused_apps::scan, &rule(APP_RULE), &env).len(), 1);
+}
+
+#[test]
+fn protected_leftover_is_filtered() {
+    let (home, apps, env) = app_setup(None);
+    fs::create_dir_all(home.path().join(".ssh")).unwrap();
+    fs::write(home.path().join(".ssh/id"), "k").unwrap();
+    let r = rule(
+        r#"type = "unused_apps", apps = [{ name = "GoLand", bundle = "GoLand.app", leftovers = ["~/.ssh"] }]"#,
+    );
+    let found = run(unused_apps::scan, &r, &env);
+    assert_eq!(
+        found[0].action,
+        Action::Trash {
+            paths: vec![apps.path().join("GoLand.app")]
+        }
+    );
+}
+
+#[test]
+fn nested_leftover_is_deduped_by_ancestry() {
+    let (home, apps, env) = app_setup(None);
+    let r = rule(
+        r#"type = "unused_apps", apps = [{ name = "GoLand", bundle = "GoLand.app", leftovers = ["~/Library/Logs/JetBrains/GoLand*", "~/Library/Logs/JetBrains"] }]"#,
+    );
+    let found = run(unused_apps::scan, &r, &env);
+    assert_eq!(
+        found[0].action,
+        Action::Trash {
+            paths: vec![
+                apps.path().join("GoLand.app"),
+                home.path().join("Library/Logs/JetBrains")
+            ]
+        }
+    );
+}
+
+#[test]
+fn symlinked_bundle_no_finding() {
+    let home = tempfile::tempdir().unwrap();
+    let apps = tempfile::tempdir().unwrap();
+    let real = tempfile::tempdir().unwrap();
+    mkext(real.path(), "X.app");
+    fs::create_dir_all(real.path().join("X.app/Contents")).unwrap();
+    fs::write(real.path().join("X.app/Contents/Info.plist"), "x").unwrap();
+    std::os::unix::fs::symlink(real.path().join("X.app"), apps.path().join("GoLand.app")).unwrap();
+    let env = FakeEnv::new(home.path()).with_applications_dir(apps.path());
+    assert!(run(unused_apps::scan, &rule(APP_RULE), &env).is_empty());
+}
+
+#[test]
+fn bundle_without_info_plist_no_finding() {
+    let (_h, apps, env) = app_setup(None);
+    fs::remove_file(apps.path().join("GoLand.app/Contents/Info.plist")).unwrap();
+    assert!(run(unused_apps::scan, &rule(APP_RULE), &env).is_empty());
+}
+
+#[test]
+fn unwritable_bundle_dir_is_blocked() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_h, apps, env) = app_setup(None);
+    let b = apps.path().join("GoLand.app");
+    fs::set_permissions(&b, fs::Permissions::from_mode(0o555)).unwrap();
+    let found = run(unused_apps::scan, &rule(APP_RULE), &env);
+    fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(found[0].blocked, Some(BlockReason::NotWritable));
 }

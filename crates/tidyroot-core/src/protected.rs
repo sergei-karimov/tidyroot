@@ -86,7 +86,7 @@ fn hits_resolved_entry(canon: &Path, home: &Path) -> bool {
     })
 }
 
-/// True iff `path` is a real (non-symlink) `*.app` directory sitting directly
+/// True iff `path` is a real (non-symlink) `*.app` directory with `Contents/Info.plist` sitting directly
 /// inside one of `app_dirs`. Such bundles are deletable even though they live
 /// outside home. Lexical check; callers must re-check right before deleting.
 pub fn is_deletable_app_bundle(path: &Path, app_dirs: &[std::path::PathBuf]) -> bool {
@@ -99,4 +99,5 @@ pub fn is_deletable_app_bundle(path: &Path, app_dirs: &[std::path::PathBuf]) -> 
     name.to_string_lossy().ends_with(".app")
         && app_dirs.iter().any(|d| d.as_path() == parent)
         && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        && std::fs::symlink_metadata(path.join("Contents/Info.plist")).is_ok_and(|m| m.is_file())
 }

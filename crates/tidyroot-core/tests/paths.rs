@@ -224,6 +224,8 @@ fn deletable_app_bundle_rules() {
     let t = tempfile::tempdir().unwrap();
     let apps = t.path().join("Applications");
     fs::create_dir_all(apps.join("X.app/Contents")).unwrap();
+    fs::write(apps.join("X.app/Contents/Info.plist"), "x").unwrap();
+    fs::create_dir_all(apps.join("NoPlist.app/Contents")).unwrap();
     fs::create_dir_all(apps.join("plain")).unwrap();
     std::os::unix::fs::symlink(apps.join("X.app"), apps.join("Link.app")).unwrap();
     let dirs = vec![apps.clone()];
@@ -234,9 +236,16 @@ fn deletable_app_bundle_rules() {
         &dirs
     ));
     assert!(!is_deletable_app_bundle(&apps.join("plain"), &dirs));
+    assert!(!is_deletable_app_bundle(&apps.join("NoPlist.app"), &dirs));
     assert!(!is_deletable_app_bundle(
         &apps.join("X.app"),
         &[t.path().to_path_buf()]
     ));
     assert!(!is_deletable_app_bundle(&apps.join("sub/../X.app"), &dirs));
+    fs::create_dir_all(apps.join("sub")).unwrap();
+    let dotted = vec![apps.join("sub/..")];
+    assert!(!is_deletable_app_bundle(
+        &apps.join("sub/../X.app"),
+        &dotted
+    ));
 }

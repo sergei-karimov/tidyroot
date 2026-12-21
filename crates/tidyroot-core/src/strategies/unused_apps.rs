@@ -46,6 +46,9 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
                 }
             }
         }
+        // Drop paths lying inside another selected path: sized and trashed once.
+        let all = paths.clone();
+        paths.retain(|p| !all.iter().any(|q| q != p && p.starts_with(q)));
         let (mut bytes, mut partial) = (0, false);
         for p in &paths {
             let s = allocated_size(p);
@@ -54,7 +57,7 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         }
         let blocked = bundle
             .parent()
-            .is_some_and(|d| !writable(d))
+            .is_some_and(|d| !writable(d) || !writable(&bundle))
             .then_some(BlockReason::NotWritable);
         out(ScanEvent::Finding(Finding {
             id: format!("{}:{}", rule.id, app.bundle),

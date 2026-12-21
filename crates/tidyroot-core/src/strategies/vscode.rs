@@ -8,15 +8,23 @@ use crate::size::allocated_size;
 use std::collections::HashSet;
 use std::path::Path;
 
+/// Directory names referenced by `extensions.json`. Each element names its dir
+/// via `relativeLocation` or (older VS Code, forks) the last component of
+/// `location.path`. `None` when the manifest is unreadable or any element names
+/// nothing: then nothing is known to be unused (fail safe).
 fn referenced(dir: &Path) -> Option<HashSet<String>> {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("extensions.json")).ok()?).ok()?;
-    Some(
-        v.as_array()?
-            .iter()
-            .filter_map(|e| e.get("relativeLocation")?.as_str().map(str::to_string))
-            .collect(),
-    )
+    v.as_array()?
+        .iter()
+        .map(|e| {
+            if let Some(r) = e.get("relativeLocation").and_then(|r| r.as_str()) {
+                return Some(r.to_string());
+            }
+            let path = e.get("location")?.get("path")?.as_str()?;
+            Some(Path::new(path).file_name()?.to_string_lossy().into_owned())
+        })
+        .collect()
 }
 
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
@@ -32,6 +40,9 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
+        // Stale = (keys of `.obsolete`) ∪ (unreferenced dirs), minus referenced. Every
+        // obsolete key that exists as a dir and is unreferenced is already an
+        // unreferenced dir, so `.obsolete` adds nothing and is not parsed.
         let mut stale: Vec<_> = entries
             .flatten()
             .filter(|e| {
