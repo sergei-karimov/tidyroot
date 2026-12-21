@@ -168,7 +168,7 @@ paths = ["~/.gradle/caches"]
 
 **Files:**
 - Create: `crates/tidyroot-core/src/env.rs`, `crates/tidyroot-core/src/testenv.rs`
-- Modify: `crates/tidyroot-core/Cargo.toml` (feature `testenv`, `sysinfo`)
+- Modify: `crates/tidyroot-core/Cargo.toml` (feature `testenv`, `sysinfo`; self dev-dependency `tidyroot-core = { path = ".", features = ["testenv"] }` so integration tests in `tests/` can use `FakeEnv`)
 - Test: `crates/tidyroot-core/tests/env.rs`
 
 **Interfaces:**
@@ -489,6 +489,7 @@ paths = ["~/.gradle/caches"]
 
 **Interfaces:**
 - Produces:
+  - `fn trash_dir() -> io::Result<PathBuf>` — the user's real Trash via `NSFileManager URLForDirectory:NSTrashDirectory inDomain:NSUserDomainMask` (independent of `$HOME`)
   - `fn move_to_trash(path: &Path) -> io::Result<PathBuf>` — `NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error`, returns resulting path in Trash. Symlink is trashed as a link.
   - `struct TrashedItem { finding_id: String, original: PathBuf, in_trash: PathBuf, bytes: u64 }` (serde)
   - `enum JournalEvent { Trashed(TrashedItem), Deleted { finding_id: String, path: PathBuf, bytes: u64 }, CommandRun { finding_id: String, program: String, args: Vec<String>, success: bool, stderr: String }, Skipped { finding_id: String, reason: String }, Purged { path: PathBuf } }` (serde, `tag = "event"`)
@@ -498,7 +499,7 @@ paths = ["~/.gradle/caches"]
 - [ ] **Step 1: Write failing tests**
 
 ```rust
-#[test] fn trash_returns_path_in_trash() { /* temp file → move_to_trash → returned path exists, starts with ~/.Trash, original gone; remove returned path at end */ }
+#[test] fn trash_returns_path_in_trash() { /* temp file → move_to_trash → returned path exists, starts with trash_dir(), original gone; remove returned path at end */ }
 #[test] fn trash_symlink_moves_link_only() { /* link -> target file; trash link → target still exists */ }
 #[test] fn journal_roundtrip() { /* record Trashed + Skipped → trashed_in_session returns the one TrashedItem */ }
 #[test] fn latest_session_picks_newest() {}
@@ -524,7 +525,7 @@ paths = ["~/.gradle/caches"]
   - `struct CleanOptions { permanent: bool }`
   - `struct CleanReport { freed_bytes: u64, trashed: Vec<TrashedItem>, skipped: Vec<(String, SkipReason)>, failed: Vec<(String, String)> }`
   - `fn clean(selected: &[Finding], catalog: &Catalog, ctx: &ScanCtx, opts: &CleanOptions, journal: &mut Journal, progress: &mut dyn FnMut(&Finding)) -> CleanReport` — order: Command actions first, then Worktree, then Trash, each largest first; `revalidate` immediately before each; Trash → `move_to_trash` (or `remove_dir_all`/`remove_file` if `permanent`); Worktree → trash the dir, then `git -C repo worktree prune`; Command → `env.run`, success → `freed_bytes += f.bytes`, else `failed`. Every outcome journaled. A finding blocked at scan time is never executed (skipped with its reason).
-  - `fn purge_trashed(items: &[TrashedItem], home: &Path, journal: &mut Journal) -> u64` — permanently removes each `in_trash` that still exists **and** lies under `home/.Trash`; returns bytes removed; others ignored.
+  - `fn purge_trashed(items: &[TrashedItem], trash_root: &Path, journal: &mut Journal) -> u64` — permanently removes each `in_trash` that still exists **and** lies under `trash_root` (callers pass `trash_dir()`); returns bytes removed; others ignored.
 
 - [ ] **Step 1: Write failing tests**
 
@@ -538,7 +539,12 @@ paths = ["~/.gradle/caches"]
 #[test] fn command_failure_reported() { /* FakeEnv docker builder prune → success false → failed has it, freed 0 */ }
 #[test] fn nested_item_gone_after_parent() { /* worktree W + W/target selected → worktree cleaned, target skipped Gone, failed empty */ }
 #[test] fn permanent_option_deletes() { /* permanent: true → path gone, trashed empty */ }
-#[test] fn purge_only_touches_own_trash_items() { /* TrashedItem in_trash outside ~/.Trash → untouched; inside → removed */ }
+#[test] fn purge_only_touches_own_trash_items() { /* trash_root = temp dir: TrashedItem in_trash outside it → untouched; inside → removed */ }
+```
+
+Tests that trash real temp files (any test here using `move_to_trash`) must purge what they trashed with `purge_trashed(.., &trash_dir()?, ..)` or remove it directly.
+
+```rust
 ```
 
 - [ ] **Step 2–4:** `cargo test -p tidyroot-core --test clean` FAIL → implement → PASS
@@ -609,7 +615,7 @@ Every rule has `title`, `description`, `after_delete` in en, ru, et, written for
 - Test: `crates/tidyroot-cli/tests/cli.rs` (uses `assert_cmd` + a temp `HOME`)
 
 **Interfaces:**
-- Consumes: `Catalog::load`, `Config::load`, `SystemEnv`, `scan_collect`, `clean`, `purge_trashed`, `Journal`, `latest_session`, `trashed_in_session`, `selected_total`, `lang_from_apple_languages`
+- Consumes: `Catalog::load`, `Config::load`, `SystemEnv`, `scan_collect`, `clean`, `purge_trashed`, `trash_dir`, `Journal`, `latest_session`, `trashed_in_session`, `selected_total`, `lang_from_apple_languages`
 - Produces commands:
   - `tidyroot scan [--json] [--lang en|ru|et]` — human output grouped by category: header with category total, rows `<risk-mark> <size> <title> — <id>` plus indented detail and `⛔ <reason>` for blocked; notices at the end; footer "default selection: X". Sizes human-readable binary (`6.1 GB`). `--json` prints `{ "findings": [...], "notices": [...] }` (serde of `Finding`).
   - `tidyroot clean [<id>...] [--defaults] [--yes] [--permanent] [--lang]` — rescans; selection = ids given (+ default-selected if `--defaults`); unknown id → error exit 2 listing it; blocked ids → printed and excluded; prints confirmation list (yellow/red/commands called out separately) and total from `selected_total`; asks `Delete? [y/N]` unless `--yes`; runs `clean`; prints report (freed / in Trash / skipped with reasons / failed); "Tidyroot moved X to Trash — run `tidyroot purge-trash --last` to delete permanently". Exit 1 if any failed.
