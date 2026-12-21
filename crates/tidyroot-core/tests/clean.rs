@@ -28,19 +28,27 @@ impl TrashGuard {
 
 impl Drop for TrashGuard {
     fn drop(&mut self) {
-        let Ok(root) = trash_dir() else { return };
+        let root = match trash_dir() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("TrashGuard: cannot locate the Trash, nothing removed: {e}");
+                return;
+            }
+        };
         for p in &self.0 {
             if !p.starts_with(&root) || p == &root {
                 continue;
             }
-            match fs::symlink_metadata(p) {
-                Ok(m) if m.is_dir() => {
-                    let _ = fs::remove_dir_all(p);
-                }
-                Ok(_) => {
-                    let _ = fs::remove_file(p);
-                }
-                Err(_) => {}
+            let removed = match fs::symlink_metadata(p) {
+                Ok(m) if m.is_dir() => fs::remove_dir_all(p),
+                Ok(_) => fs::remove_file(p),
+                Err(_) => Ok(()),
+            };
+            if let Err(e) = removed {
+                eprintln!(
+                    "TrashGuard: could not remove {} from the Trash: {e}",
+                    p.display()
+                );
             }
         }
     }

@@ -53,7 +53,9 @@ fn size_does_not_follow_symlinks() {
 struct Restore(PathBuf);
 impl Drop for Restore {
     fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        if let Err(e) = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)) {
+            eprintln!("could not restore permissions of {}: {e}", self.0.display());
+        }
     }
 }
 

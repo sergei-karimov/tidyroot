@@ -21,14 +21,16 @@ impl TrashGuard {
 impl Drop for TrashGuard {
     fn drop(&mut self) {
         if let Some(p) = &self.0 {
-            match fs::symlink_metadata(p) {
-                Ok(m) if m.is_dir() => {
-                    let _ = fs::remove_dir_all(p);
-                }
-                Ok(_) => {
-                    let _ = fs::remove_file(p);
-                }
-                Err(_) => {}
+            let removed = match fs::symlink_metadata(p) {
+                Ok(m) if m.is_dir() => fs::remove_dir_all(p),
+                Ok(_) => fs::remove_file(p),
+                Err(_) => Ok(()),
+            };
+            if let Err(e) = removed {
+                eprintln!(
+                    "TrashGuard: could not remove {} from the Trash: {e}",
+                    p.display()
+                );
             }
         }
     }
