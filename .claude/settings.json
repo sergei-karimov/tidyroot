@@ -1,0 +1,29 @@
+{
+  "enabledPlugins": {
+    "superpowers@claude-plugins-official": true
+  },
+  "permissions": {
+    "allow": [
+      "Bash(cargo build:*)",
+      "Bash(cargo test:*)",
+      "Bash(cargo fmt:*)",
+      "Bash(cargo clippy:*)",
+      "Bash(cargo check:*)",
+      "Bash(cargo add:*)",
+      "Bash(cargo tree:*)",
+      "Bash(cargo run -p tidyroot-cli -- scan:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git show:*)"
+    ],
+    "deny": [
+      "Bash(cargo run -p tidyroot-cli -- clean:*)",
+      "Bash(cargo run -p tidyroot-cli -- purge-trash:*)",
+      "Bash(./target/release/tidyroot clean:*)",
+      "Bash(./target/release/tidyroot purge-trash:*)",
+      "Bash(./target/debug/tidyroot clean:*)",
+      "Bash(./target/debug/tidyroot purge-trash:*)"
+    ]
+  }
+}

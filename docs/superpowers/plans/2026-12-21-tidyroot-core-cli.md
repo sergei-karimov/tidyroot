@@ -6,7 +6,7 @@
 
 **Architecture:** Cargo workspace. `tidyroot-core` is a library with no GUI dependency: built-in TOML rule catalog → strategies produce `Finding`s → safety checks block unsafe ones → cleaner re-validates and moves to Trash / runs tool commands → journal. All OS access that tests must fake (commands, processes, Spotlight dates, clock, home) goes through an `Env` trait; filesystem work runs for real on temp dirs. `tidyroot-cli` is a thin `clap` front end. The GPUI app (plan 2) and the release pipeline (plan 3) are separate plans.
 
-**Tech Stack:** Rust stable (2024 edition), serde + toml + serde_json, glob, jwalk, sysinfo, objc2 + objc2-foundation (Trash), thiserror, clap, anyhow (CLI only), tempfile (dev).
+**Tech Stack:** Rust 1.97.1 (pinned in `rust-toolchain.toml`, 2024 edition), serde + toml + serde_json, glob, jwalk, sysinfo, objc2 + objc2-foundation (Trash), thiserror, clap, anyhow (CLI only), tempfile (dev).
 
 **Spec:** `docs/superpowers/specs/2026-12-21-tidyroot-design.md` (Russian). Read it before starting any task.
 
@@ -81,7 +81,7 @@ crates/tidyroot-cli/
 ### Task 1: Workspace + i18n
 
 **Files:**
-- Create: `Cargo.toml`, `crates/tidyroot-core/Cargo.toml`, `crates/tidyroot-core/src/lib.rs`, `crates/tidyroot-core/src/i18n.rs`, `.gitignore` (`/target`)
+- Create: `Cargo.toml`, `crates/tidyroot-core/Cargo.toml`, `crates/tidyroot-core/src/lib.rs`, `crates/tidyroot-core/src/i18n.rs` (`.gitignore`, `rust-toolchain.toml`, `AGENTS.md` already exist)
 - Test: `crates/tidyroot-core/src/i18n.rs` (unit tests)
 
 **Interfaces:**
