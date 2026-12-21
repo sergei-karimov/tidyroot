@@ -1,0 +1,32 @@
+[[rule]]
+id = "build-artifacts"
+category = "projects"
+risk = "yellow"
+title = { en = "Build folders of projects", ru = "Папки сборки проектов", et = "Projektide ehituskaustad" }
+description = { en = "Generated folders next to your project files: Rust target, node_modules, Dart .dart_tool and build, Gradle build and .gradle, .NET bin and obj, Python .venv. They hold only what the tools produced from your source code.", ru = "Автоматически созданные папки рядом с файлами проектов: Rust target, node_modules, Dart .dart_tool и build, Gradle build и .gradle, .NET bin и obj, Python .venv. В них только то, что инструменты собрали из вашего кода.", et = "Projektifailide kõrval olevad automaatselt loodud kaustad: Rusti target, node_modules, Darti .dart_tool ja build, Gradle'i build ja .gradle, .NET-i bin ja obj, Pythoni .venv. Neis on ainult see, mida tööriistad on sinu lähtekoodist ehitanud." }
+after_delete = { en = "Rebuilt automatically on the next build or install (it can take a few minutes). Your source code is not touched.", ru = "Пересоздаётся при следующей сборке или установке зависимостей (может занять несколько минут). Ваш исходный код не затрагивается.", et = "Luuakse uuesti järgmisel ehitamisel või sõltuvuste paigaldamisel (see võib võtta mõne minuti). Sinu lähtekoodi ei puudutata." }
+
+[rule.kind]
+type = "project_artifacts"
+artifacts = [
+  { dir = "target", markers = ["Cargo.toml"] },
+  { dir = "node_modules", markers = ["package.json"] },
+  { dir = ".dart_tool", markers = ["pubspec.yaml"] },
+  { dir = "build", markers = ["pubspec.yaml"] },
+  { dir = "build", markers = ["build.gradle", "build.gradle.kts"] },
+  { dir = ".gradle", markers = ["settings.gradle", "settings.gradle.kts"] },
+  { dir = "bin", markers = ["*.csproj"] },
+  { dir = "obj", markers = ["*.csproj"] },
+  { dir = ".venv", markers = ["pyproject.toml"] },
+]
+
+[[rule]]
+id = "git-worktrees"
+category = "projects"
+risk = "red"
+title = { en = "Git worktrees", ru = "Git worktree", et = "Git worktree'id" }
+description = { en = "Extra working copies of your repositories created with git worktree. Only copies with no uncommitted and no unpushed changes can be selected; the rest are shown as blocked.", ru = "Дополнительные рабочие копии репозиториев, созданные командой git worktree. Выбрать можно только копии без незакоммиченных и незапушенных изменений, остальные показаны как заблокированные.", et = "Repositooriumide lisatöökoopiad, mis on loodud käsuga git worktree. Valida saab ainult need, kus pole sisse kandmata ega üleslaadimata muudatusi; ülejäänud on näidatud blokeeritutena." }
+after_delete = { en = "The folder goes to the Trash and the worktree is removed from git. The branch and all pushed commits stay in the repository.", ru = "Папка уходит в Корзину, worktree удаляется из git. Ветка и все отправленные коммиты остаются в репозитории.", et = "Kaust liigub prügikasti ja worktree eemaldatakse gitist. Haru ja kõik üleslaaditud commit'id jäävad repositooriumisse." }
+
+[rule.kind]
+type = "git_worktrees"

@@ -1,0 +1,91 @@
+[[rule]]
+id = "claude-desktop-cache"
+category = "ai_tools"
+risk = "green"
+title = { en = "Claude desktop app caches", ru = "Кэши приложения Claude", et = "Claude'i töölauarakenduse vahemälud" }
+description = { en = "Temporary caches of the Claude desktop app (web cache, graphics cache, shared dictionaries).", ru = "Временные кэши настольного приложения Claude (веб-кэш, графический кэш, общие словари).", et = "Claude'i töölauarakenduse ajutised vahemälud (veebivahemälu, graafikavahemälu, jagatud sõnastikud)." }
+after_delete = { en = "The app recreates them as needed. Your chats and settings are not affected. Quit Claude first.", ru = "Приложение создаст их заново при необходимости. Чаты и настройки не затрагиваются. Сначала закройте Claude.", et = "Rakendus loob need vajaduse korral uuesti. Sinu vestlusi ja seadeid see ei mõjuta. Sulge enne Claude." }
+detect = { paths = ["~/Library/Application Support/Claude"] }
+running_apps = ["Claude"]
+
+[rule.kind]
+type = "paths"
+paths = [
+  "~/Library/Application Support/Claude/Cache.noindex",
+  "~/Library/Application Support/Claude/GraphiteDawnCache",
+  "~/Library/Application Support/Claude/Shared Dictionary",
+]
+
+[[rule]]
+id = "claude-code-old-versions"
+category = "ai_tools"
+risk = "green"
+title = { en = "Old Claude Code versions", ru = "Старые версии Claude Code", et = "Claude Code'i vanad versioonid" }
+description = { en = "Older downloaded builds of Claude Code kept by the Claude desktop app. The newest version is kept.", ru = "Старые скачанные сборки Claude Code, которые хранит приложение Claude. Самая новая версия сохраняется.", et = "Claude Code'i vanemad allalaaditud versioonid, mida Claude'i rakendus hoiab. Uusim versioon jäetakse alles." }
+after_delete = { en = "Nothing changes for you: the newest version stays and is used. An old version is downloaded again only if it is requested.", ru = "Для вас ничего не меняется: новейшая версия остаётся и используется. Старая скачается заново, только если она понадобится.", et = "Sinu jaoks ei muutu midagi: uusim versioon jääb alles ja seda kasutatakse. Vana versioon laaditakse uuesti alla vaid siis, kui seda küsitakse." }
+detect = { paths = ["~/Library/Application Support/Claude/claude-code"] }
+
+[rule.kind]
+type = "versioned"
+parents = ["~/Library/Application Support/Claude/claude-code"]
+keep = "newest"
+
+[[rule]]
+id = "claude-vm-bundle"
+category = "ai_tools"
+risk = "yellow"
+title = { en = "Claude local agent VM", ru = "Виртуальная машина локального агента Claude", et = "Claude'i kohaliku agendi virtuaalmasin" }
+description = { en = "The virtual machine image that the Claude app uses to run agents locally. It takes about 7 GB.", ru = "Образ виртуальной машины, в которой приложение Claude запускает агентов локально. Занимает около 7 ГБ.", et = "Virtuaalmasina kujutis, milles Claude'i rakendus kohalikke agente käivitab. Võtab umbes 7 GB." }
+after_delete = { en = "Downloaded again (about 7 GB) the next time you run a local agent. Quit Claude first.", ru = "Скачается заново (около 7 ГБ) при следующем запуске локального агента. Сначала закройте Claude.", et = "Laaditakse uuesti alla (umbes 7 GB), kui järgmine kord kohalikku agenti käivitad. Sulge enne Claude." }
+detect = { paths = ["~/Library/Application Support/Claude/vm_bundles"] }
+running_apps = ["Claude"]
+
+[rule.kind]
+type = "paths"
+paths = ["~/Library/Application Support/Claude/vm_bundles"]
+
+[[rule]]
+id = "codex-updates"
+category = "ai_tools"
+risk = "green"
+title = { en = "Codex update downloads", ru = "Загрузки обновлений Codex", et = "Codexi uuenduste allalaadimised" }
+description = { en = "Update packages downloaded by the Codex app (Sparkle updater cache).", ru = "Пакеты обновлений, скачанные приложением Codex (кэш Sparkle).", et = "Codexi rakenduse allalaaditud uuenduspaketid (Sparkle'i vahemälu)." }
+after_delete = { en = "Already installed updates are not affected. A pending update is downloaded again.", ru = "Уже установленные обновления не затрагиваются. Ожидающее обновление скачается заново.", et = "Juba paigaldatud uuendusi see ei mõjuta. Ootel uuendus laaditakse uuesti alla." }
+detect = { paths = ["~/Library/Caches/com.openai.codex"] }
+
+[rule.kind]
+type = "paths"
+paths = ["~/Library/Caches/com.openai.codex/org.sparkle-project.Sparkle"]
+
+[[rule]]
+id = "codex-old-versions"
+category = "ai_tools"
+risk = "green"
+title = { en = "Old Codex versions", ru = "Старые версии Codex", et = "Codexi vanad versioonid" }
+description = { en = "Older Codex builds in ~/.codex/packages. The version that `current` points to is kept.", ru = "Старые сборки Codex в ~/.codex/packages. Версия, на которую указывает `current`, сохраняется.", et = "Codexi vanemad versioonid kaustas ~/.codex/packages. Versioon, millele viitab `current`, jäetakse alles." }
+after_delete = { en = "Codex keeps using the current version. Old versions are not needed.", ru = "Codex продолжает использовать текущую версию. Старые версии не нужны.", et = "Codex kasutab edasi praegust versiooni. Vanu versioone pole vaja." }
+detect = { paths = ["~/.codex"] }
+
+[rule.kind]
+type = "versioned"
+parents = ["~/.codex/packages/*/releases"]
+keep = "current_symlink"
+
+[[rule]]
+id = "codex-caches"
+category = "ai_tools"
+risk = "green"
+title = { en = "Codex caches", ru = "Кэши Codex", et = "Codexi vahemälud" }
+description = { en = "Temporary caches of Codex and its desktop app (downloaded components, certificate data, graphics cache).", ru = "Временные кэши Codex и его настольного приложения (скачанные компоненты, данные сертификатов, графический кэш).", et = "Codexi ja selle töölauarakenduse ajutised vahemälud (allalaaditud komponendid, sertifikaadiandmed, graafikavahemälu)." }
+after_delete = { en = "Recreated automatically when needed. Your sessions and settings are not affected. Quit Codex and ChatGPT first.", ru = "Создаются заново при необходимости. Сессии и настройки не затрагиваются. Сначала закройте Codex и ChatGPT.", et = "Luuakse vajaduse korral automaatselt uuesti. Sinu seansse ja seadeid see ei mõjuta. Sulge enne Codex ja ChatGPT." }
+detect = { paths = ["~/.codex", "~/Library/Application Support/Codex"] }
+running_apps = ["ChatGPT", "Codex"]
+
+[rule.kind]
+type = "paths"
+paths = [
+  "~/.codex/cache",
+  "~/Library/Application Support/Codex/CertificateRevocation",
+  "~/Library/Application Support/Codex/component_crx_cache",
+  "~/Library/Application Support/Codex/GraphiteDawnCache",
+]

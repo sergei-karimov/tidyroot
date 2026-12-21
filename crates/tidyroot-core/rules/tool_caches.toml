@@ -1,0 +1,89 @@
+[[rule]]
+id = "gradle-caches"
+category = "tool_caches"
+risk = "green"
+title = { en = "Gradle caches", ru = "Кэш Gradle", et = "Gradle'i vahemälu" }
+description = { en = "Libraries and build data that Gradle (Android and Java builds) has downloaded to ~/.gradle/caches.", ru = "Библиотеки и данные сборки, которые Gradle (сборка Android и Java) скачал в ~/.gradle/caches.", et = "Teegid ja ehitusandmed, mille Gradle (Androidi ja Java ehitus) on kausta ~/.gradle/caches alla laadinud." }
+after_delete = { en = "Gradle downloads everything again on the next build; the first build will be slower.", ru = "Gradle скачает заново при следующей сборке; первая сборка будет медленнее.", et = "Gradle laadib kõik järgmisel ehitamisel uuesti alla; esimene ehitus on aeglasem." }
+detect = { paths = ["~/.gradle"] }
+
+[rule.kind]
+type = "paths"
+paths = ["~/.gradle/caches"]
+
+[[rule]]
+id = "konan-deps"
+category = "tool_caches"
+risk = "green"
+title = { en = "Kotlin/Native dependencies", ru = "Зависимости Kotlin/Native", et = "Kotlin/Native'i sõltuvused" }
+description = { en = "Compilers and toolchains that Kotlin/Native (used by Kotlin Multiplatform) downloaded to ~/.konan/dependencies.", ru = "Компиляторы и тулчейны, которые Kotlin/Native (используется в Kotlin Multiplatform) скачал в ~/.konan/dependencies.", et = "Kompilaatorid ja tööriistaketid, mille Kotlin/Native (kasutusel Kotlin Multiplatformis) on kausta ~/.konan/dependencies alla laadinud." }
+after_delete = { en = "Downloaded again on the next Kotlin/Native build (can be a few hundred MB).", ru = "Скачаются заново при следующей сборке Kotlin/Native (это может быть несколько сотен МБ).", et = "Laaditakse uuesti alla järgmisel Kotlin/Native'i ehitamisel (võib olla paarsada MB)." }
+detect = { paths = ["~/.konan"] }
+
+[rule.kind]
+type = "paths"
+paths = ["~/.konan/dependencies"]
+
+[[rule]]
+id = "nuget-packages"
+category = "tool_caches"
+risk = "green"
+title = { en = "NuGet packages", ru = "Пакеты NuGet", et = "NuGeti paketid" }
+description = { en = "Downloaded .NET packages in ~/.nuget/packages. Projects only keep references to them.", ru = "Скачанные пакеты .NET в ~/.nuget/packages. В проектах хранятся только ссылки на них.", et = "Allalaaditud .NET-i paketid kaustas ~/.nuget/packages. Projektides on neile vaid viited." }
+after_delete = { en = "Restored automatically on the next dotnet restore or build.", ru = "Восстановятся автоматически при следующем dotnet restore или сборке.", et = "Taastatakse automaatselt järgmisel dotnet restore'il või ehitamisel." }
+detect = { paths = ["~/.nuget"] }
+
+[rule.kind]
+type = "paths"
+paths = ["~/.nuget/packages"]
+
+[[rule]]
+id = "uv-cache"
+category = "tool_caches"
+risk = "green"
+title = { en = "uv cache (Python)", ru = "Кэш uv (Python)", et = "uv vahemälu (Python)" }
+description = { en = "Python packages and builds cached by the uv tool in ~/.cache/uv.", ru = "Пакеты Python и сборки, которые инструмент uv кэширует в ~/.cache/uv.", et = "Pythoni paketid ja ehitised, mida tööriist uv vahemällu salvestab kaustas ~/.cache/uv." }
+after_delete = { en = "uv downloads the packages again when they are needed.", ru = "uv скачает пакеты заново, когда они понадобятся.", et = "uv laadib paketid uuesti alla, kui neid vaja läheb." }
+detect = { paths = ["~/.cache/uv"] }
+
+[rule.kind]
+type = "paths"
+paths = ["~/.cache/uv"]
+
+[[rule]]
+id = "npm-cache"
+category = "tool_caches"
+risk = "green"
+title = { en = "npm cache", ru = "Кэш npm", et = "npm-i vahemälu" }
+description = { en = "Package downloads cached by npm in ~/.npm/_cacache.", ru = "Скачанные пакеты, которые npm кэширует в ~/.npm/_cacache.", et = "Allalaaditud paketid, mida npm salvestab vahemällu kaustas ~/.npm/_cacache." }
+after_delete = { en = "npm downloads packages again on the next install; installs may be slower once.", ru = "npm скачает пакеты заново при следующей установке; один раз установка может идти дольше.", et = "npm laadib paketid järgmisel paigaldamisel uuesti alla; paigaldus võib korra olla aeglasem." }
+detect = { paths = ["~/.npm"] }
+
+[rule.kind]
+type = "paths"
+paths = ["~/.npm/_cacache"]
+
+[[rule]]
+id = "pub-cache"
+category = "tool_caches"
+risk = "green"
+title = { en = "Dart/Flutter pub cache", ru = "Кэш pub (Dart/Flutter)", et = "Dart/Flutteri pub-vahemälu" }
+description = { en = "Dart and Flutter packages downloaded from pub.dev to ~/.pub-cache/hosted.", ru = "Пакеты Dart и Flutter, скачанные с pub.dev в ~/.pub-cache/hosted.", et = "Dart/Flutteri paketid, mis on pub.dev-ist kausta ~/.pub-cache/hosted alla laaditud." }
+after_delete = { en = "Restored on the next flutter pub get or dart pub get (needs internet).", ru = "Восстановятся при следующем flutter pub get или dart pub get (нужен интернет).", et = "Taastatakse järgmisel flutter pub get'il või dart pub get'il (vaja on internetti)." }
+detect = { paths = ["~/.pub-cache"] }
+
+[rule.kind]
+type = "paths"
+paths = ["~/.pub-cache/hosted"]
+
+[[rule]]
+id = "homebrew"
+category = "tool_caches"
+risk = "green"
+title = { en = "Homebrew downloads", ru = "Загрузки Homebrew", et = "Homebrew allalaadimised" }
+description = { en = "Old installer downloads and outdated package versions that Homebrew keeps. Cleaned with the official brew cleanup command.", ru = "Старые скачанные установщики и устаревшие версии пакетов, которые хранит Homebrew. Очистка выполняется официальной командой brew cleanup.", et = "Vanad allalaaditud paigaldusfailid ja aegunud pakettide versioonid, mida Homebrew hoiab. Puhastatakse ametliku käsuga brew cleanup." }
+after_delete = { en = "Installed programs keep working. Homebrew downloads files again if you reinstall something.", ru = "Установленные программы продолжают работать. Если что-то переустановить, Homebrew скачает файлы заново.", et = "Paigaldatud programmid töötavad edasi. Kui midagi uuesti paigaldad, laadib Homebrew failid uuesti alla." }
+detect = { commands = ["brew"] }
+
+[rule.kind]
+type = "brew"

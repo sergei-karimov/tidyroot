@@ -1,0 +1,23 @@
+[[rule]]
+id = "ollama-models"
+category = "docker_vm"
+risk = "yellow"
+title = { en = "Ollama models", ru = "Модели Ollama", et = "Ollama mudelid" }
+description = { en = "Local AI models downloaded with Ollama. Each model is large (several GB); select only the ones you no longer use.", ru = "Локальные ИИ-модели, скачанные через Ollama. Каждая модель большая (несколько ГБ); выбирайте только те, которыми больше не пользуетесь.", et = "Ollamaga allalaaditud kohalikud tehisintellekti mudelid. Iga mudel on suur (mitu GB); vali ainult need, mida enam ei kasuta." }
+after_delete = { en = "Removed with the official ollama rm command. You can download a model again with ollama pull (needs internet).", ru = "Удаляются официальной командой ollama rm. Модель можно скачать снова через ollama pull (нужен интернет).", et = "Eemaldatakse ametliku käsuga ollama rm. Mudeli saab uuesti alla laadida käsuga ollama pull (vaja on internetti)." }
+detect = { commands = ["ollama"] }
+
+[rule.kind]
+type = "ollama"
+
+[[rule]]
+id = "docker"
+category = "docker_vm"
+risk = "red"
+title = { en = "Docker", ru = "Docker", et = "Docker" }
+description = { en = "Unused Docker data: stopped containers, dangling images, unused volumes and build cache. Each group has its own risk; volumes may contain databases, so check them carefully.", ru = "Неиспользуемые данные Docker: остановленные контейнеры, неиспользуемые образы, тома и кэш сборки. У каждой группы свой уровень риска; в томах могут быть базы данных, проверяйте их внимательно.", et = "Kasutamata Dockeri andmed: peatatud konteinerid, kasutamata kujutised, andmemahud ja ehitusvahemälu. Igal rühmal on oma riskitase; andmemahtudes võivad olla andmebaasid, seega kontrolli neid hoolikalt." }
+after_delete = { en = "Images and build cache are downloaded or rebuilt when needed. Deleted volumes and their data cannot be restored.", ru = "Образы и кэш сборки скачиваются или собираются заново при необходимости. Удалённые тома и их данные восстановить нельзя.", et = "Kujutised ja ehitusvahemälu laaditakse alla või ehitatakse vajaduse korral uuesti. Kustutatud andmemahte ja nende andmeid taastada ei saa." }
+detect = { commands = ["docker"] }
+
+[rule.kind]
+type = "docker"

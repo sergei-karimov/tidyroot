@@ -1,0 +1,28 @@
+[[rule]]
+id = "android-sdk"
+category = "mobile"
+risk = "yellow"
+title = { en = "Android SDK", ru = "Android SDK", et = "Android SDK" }
+description = { en = "The Android SDK in ~/Library/Android/sdk: platforms, build tools, system images and emulator. Often tens of GB. Deleting all of it is rarely what you want.", ru = "Android SDK в ~/Library/Android/sdk: платформы, build-tools, образы систем и эмулятор. Часто десятки ГБ. Удалять всё целиком нужно редко.", et = "Android SDK kaustas ~/Library/Android/sdk: platvormid, ehitustööriistad, süsteemikujutised ja emulaator. Sageli kümneid GB. Kogu SDK kustutamine on harva see, mida vaja." }
+after_delete = { en = "Android Studio offers to download the needed SDK parts again (tens of GB, needs internet). Android builds will not work until then. Quit Android Studio first.", ru = "Android Studio предложит скачать нужные части SDK заново (десятки ГБ, нужен интернет). До этого сборка Android работать не будет. Сначала закройте Android Studio.", et = "Android Studio pakub vajalikud SDK osad uuesti alla laadida (kümneid GB, vaja on internetti). Seni Androidi ehitus ei tööta. Sulge enne Android Studio." }
+detect = { paths = ["~/Library/Android/sdk"] }
+running_apps = ["Android Studio"]
+
+[rule.kind]
+type = "paths"
+paths = ["~/Library/Android/sdk"]
+
+[[rule]]
+id = "android-emulators"
+category = "mobile"
+risk = "yellow"
+title = { en = "Android emulators", ru = "Эмуляторы Android", et = "Androidi emulaatorid" }
+description = { en = "Virtual Android devices (AVD) and emulator caches in ~/.android. The debug signing key and adb keys are never touched.", ru = "Виртуальные устройства Android (AVD) и кэши эмулятора в ~/.android. Ключ отладочной подписи и ключи adb никогда не затрагиваются.", et = "Androidi virtuaalseadmed (AVD) ja emulaatori vahemälud kaustas ~/.android. Silumisallkirja võtit ja adb võtmeid ei puudutata kunagi." }
+after_delete = { en = "Virtual devices must be created again in Android Studio, and apps and data inside them are lost. Close running emulators first.", ru = "Виртуальные устройства придётся создать заново в Android Studio, приложения и данные внутри них пропадут. Сначала закройте работающие эмуляторы.", et = "Virtuaalseadmed tuleb Android Studios uuesti luua ning nendes olevad rakendused ja andmed kaovad. Sulge enne töötavad emulaatorid." }
+detect = { paths = ["~/.android/avd", "~/.android/cache"] }
+running_apps = ["Android Studio"]
+running_paths = ["~/Library/Android/sdk/emulator"]
+
+[rule.kind]
+type = "paths"
+paths = ["~/.android/avd", "~/.android/cache"]

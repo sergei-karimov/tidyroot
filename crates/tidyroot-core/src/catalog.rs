@@ -3,7 +3,14 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-const BUILTIN: &[&str] = &[include_str!("../rules/example.toml")];
+const BUILTIN: &[&str] = &[
+    include_str!("../rules/projects.toml"),
+    include_str!("../rules/tool_caches.toml"),
+    include_str!("../rules/ide_editors.toml"),
+    include_str!("../rules/ai_tools.toml"),
+    include_str!("../rules/docker_vm.toml"),
+    include_str!("../rules/mobile.toml"),
+];
 
 #[derive(Debug, Clone)]
 pub struct Catalog {
