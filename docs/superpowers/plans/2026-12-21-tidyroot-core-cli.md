@@ -521,8 +521,9 @@ paths = ["~/.gradle/caches"]
 **Interfaces:**
 - Consumes: `Finding`, `Action`, `Catalog`, `ScanCtx`, `move_to_trash`, `Journal`, `worktree_status`, `block_for`, `running_app_block`, `in_use_block`, `is_protected`
 - Produces:
+  - `fn open_files(env: &dyn Env) -> io::Result<Vec<(u32, PathBuf)>>` in `safety.rs` — one `env.run("lsof", &["-n", "-P", "-F", "pn"], None)` call; parse `p<pid>` / `n<path>` lines (absolute paths only); non-zero exit **with non-empty stdout** is normal for lsof (permission noise) and is accepted; spawn failure or empty stdout → `Err`. Spec: "то, что используется запущенным процессом (открытые файлы под путём)".
   - `enum SkipReason { Gone, Blocked(BlockReason) }` with `message(&self, Lang) -> String`
-  - `fn revalidate(f: &Finding, rule: &Rule, ctx: &ScanCtx) -> Result<(), SkipReason>` — `env.processes()` `Err` → `Blocked(ProcessCheckUnavailable)` for every action; Trash: every path still exists (none → `Gone`; some → proceed with the existing ones), not protected (a path passes if `!is_protected(p, home) || is_deletable_app_bundle(p, &env.applications_dirs())`), `running_app_block`, `in_use_block`; Worktree: dir exists else `Gone`, `block_for(worktree_status)`, running apps; Command: `which(program)` else `Gone`, running apps.
+  - `fn revalidate(f: &Finding, rule: &Rule, ctx: &ScanCtx) -> Result<(), SkipReason>` — `env.processes()` `Err` → `Blocked(ProcessCheckUnavailable)` for every action; for Trash and Worktree actions, any open file (from `open_files`, read once per `clean` call and passed in via a private context) lying under an action path → `Blocked(InUse { pid })`, and `open_files` `Err` → `Blocked(ProcessCheckUnavailable)`; Trash: every path still exists (none → `Gone`; some → proceed with the existing ones), not protected (a path passes if `!is_protected(p, home) || is_deletable_app_bundle(p, &env.applications_dirs())`), `running_app_block`, `in_use_block`; Worktree: dir exists else `Gone`, `block_for(worktree_status)`, running apps; Command: `which(program)` else `Gone`, running apps.
   - `struct CleanOptions { permanent: bool }`
   - `struct CleanReport { freed_bytes: u64, trashed: Vec<TrashedItem>, skipped: Vec<(String, SkipReason)>, failed: Vec<(String, String)> }`
   - `fn clean(selected: &[Finding], catalog: &Catalog, ctx: &ScanCtx, opts: &CleanOptions, journal: &mut Journal, progress: &mut dyn FnMut(&Finding)) -> CleanReport` — order: Command actions first, then Worktree, then Trash, each largest first; `revalidate` immediately before each; Trash → `move_to_trash` (or `remove_dir_all`/`remove_file` if `permanent`); Worktree → trash the dir, then `git -C repo worktree prune`; Command → `env.run`, success → `freed_bytes += f.bytes`, else `failed`. Every outcome journaled. A finding blocked at scan time is never executed (skipped with its reason).
@@ -535,6 +536,8 @@ paths = ["~/.gradle/caches"]
 #[test] fn gone_between_scan_and_clean_is_skipped() { /* scan, then rm -rf path, then clean → skipped Gone, failed empty */ }
 #[test] fn worktree_dirtied_after_scan_is_skipped() { /* real repo; scan clean worktree; then create untracked file; clean → skipped Blocked(Uncommitted) and dir still exists */ }
 #[test] fn worktree_removed_via_trash_and_pruned() { /* clean pushed worktree → dir gone from original place, `git worktree list` no longer lists it, branch still exists */ }
+#[test] fn open_file_under_path_blocks() { /* FakeEnv lsof output "p42\nn<path>/lib/x.dylib\n" → skipped Blocked(InUse{pid:42}), path still exists */ }
+#[test] fn lsof_failure_blocks_trash() { /* lsof not registered → skipped Blocked(ProcessCheckUnavailable) */ }
 #[test] fn app_started_after_scan_blocks() { /* FakeEnv: after scan add process → skipped Blocked(AppRunning) */ }
 #[test] fn blocked_at_scan_never_executed() {}
 #[test] fn command_failure_reported() { /* FakeEnv docker builder prune → success false → failed has it, freed 0 */ }
