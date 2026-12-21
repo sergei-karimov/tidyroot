@@ -15,8 +15,9 @@ use std::time::{Duration, SystemTime};
 
 const MAX_DEPTH: usize = 4;
 const SKIP_DIRS: [&str; 3] = [".git", "node_modules", "target"];
-/// Directory names of plain build output: an ignored path with any such component
-/// is not worth listing as an at-risk file.
+/// Directory names of plain build output. `--ignored=matching` reports an ignored
+/// directory as one `dir/` entry, so an entry whose last component is such a name
+/// is build output; a file inside a tracked `bin/` folder is still listed.
 const ARTIFACT_DIRS: [&str; 10] = [
     "target",
     "node_modules",
@@ -181,7 +182,7 @@ pub fn worktree_status(env: &dyn Env, wt: &Path, repo: &Path) -> io::Result<Work
         .split('\0')
         .filter_map(|r| r.strip_prefix("!! "))
         .map(|p| p.strip_suffix('/').unwrap_or(p))
-        .filter(|p| !p.split('/').any(|c| ARTIFACT_DIRS.contains(&c)))
+        .filter(|p| !ARTIFACT_DIRS.contains(&p.rsplit('/').next().unwrap_or(p)))
         .map(str::to_string)
         .collect();
     // Display only: a failure here never affects safety.

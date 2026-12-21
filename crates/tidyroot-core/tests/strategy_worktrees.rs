@@ -248,6 +248,28 @@ fn nested_artifact_dirs_are_not_listed_as_ignored() {
 }
 
 #[test]
+fn ignored_file_inside_tracked_bin_folder_is_listed() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    fs::create_dir_all(wt.join("tools/bin")).unwrap();
+    fs::write(wt.join("tools/bin/run.sh"), "echo").unwrap();
+    fs::write(wt.join(".gitignore"), "/bin/\nsrc/App/bin/\n*.env\n").unwrap();
+    git(fx.h(), &wt, &["add", "."]);
+    git(fx.h(), &wt, &["commit", "-m", "tools"]);
+    git(fx.h(), &wt, &["push"]);
+    fs::write(wt.join("tools/bin/secret.env"), "SECRET=1").unwrap();
+    fs::create_dir_all(wt.join("src/App/bin/Debug")).unwrap();
+    fs::write(wt.join("src/App/bin/Debug/out.dll"), "x").unwrap();
+    let f = scan(&fx);
+    let ignored: Vec<&str> = f[0]
+        .detail
+        .iter()
+        .filter_map(|d| d.en.strip_prefix("Ignored by git: "))
+        .collect();
+    assert_eq!(ignored, ["tools/bin/secret.env"], "{:?}", f[0].detail);
+}
+
+#[test]
 fn git_reads_take_no_optional_locks() {
     let fx = setup();
     let wt = fx.pushed_worktree("wt");

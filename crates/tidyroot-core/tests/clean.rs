@@ -411,6 +411,33 @@ fn worktree_with_new_ignored_file_after_scan_is_skipped() {
 }
 
 #[test]
+fn new_ignored_file_in_tracked_bin_folder_after_scan_is_skipped() {
+    let fx = git_setup();
+    fs::create_dir_all(fx.wt.join("tools/bin")).unwrap();
+    fs::write(fx.wt.join("tools/bin/run.sh"), "echo").unwrap();
+    fs::write(fx.wt.join(".gitignore"), "target\n/bin/\n*.env\n").unwrap();
+    git(fx.h(), &fx.wt, &["add", "."]);
+    git(fx.h(), &fx.wt, &["commit", "-m", "tools"]);
+    git(fx.h(), &fx.wt, &["push"]);
+    fs::write(fx.wt.join("tools/bin/secret.env"), "SECRET=1").unwrap();
+    let cat = rules(WT_RULE);
+    let env = env(fx.h());
+    let cfg = fx.config();
+    let findings = scan(&cat, &env, &cfg);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].blocked, None);
+    fs::write(fx.wt.join("tools/bin/other.env"), "SECRET=2").unwrap();
+    let r = run(&findings, &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::ChangedSinceScan)]
+    );
+    assert!(fx.wt.join("tools/bin/other.env").exists());
+    assert!(r.report.trashed.is_empty());
+}
+
+#[test]
 fn worktree_with_ignored_file_shown_at_scan_is_cleaned() {
     let fx = git_setup();
     fs::write(fx.wt.join(".gitignore"), "target\n.env\n").unwrap();

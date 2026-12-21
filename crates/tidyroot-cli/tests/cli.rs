@@ -404,3 +404,38 @@ fn refuses_to_start_without_a_usable_home() {
     let et = scan_with_home(None, "et");
     assert!(String::from_utf8_lossy(&et.stderr).contains("ei käivitu"));
 }
+
+#[test]
+fn clean_prompt_shows_finding_detail() {
+    let home = tempfile::tempdir().unwrap();
+    for v in ["tool-1.0", "tool-2.0"] {
+        let d = home.path().join("vers").join(v);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("blob"), vec![7u8; 1 << 16]).unwrap();
+    }
+    let rules = home.path().join(".config/tidyroot/rules.d");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(
+        rules.join("v.toml"),
+        r#"[[rule]]
+id = "vers"
+category = "tool_caches"
+risk = "green"
+title = { en = "Old tool versions" }
+description = { en = "d" }
+after_delete = { en = "a" }
+kind = { type = "versioned", parents = ["~/vers"], keep = "newest" }
+"#,
+    )
+    .unwrap();
+    let out = tidyroot(home.path())
+        .args(["clean", "vers:vers/tool-1.0", "--lang", "ru"])
+        .write_stdin("n\n")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout.contains("Удалить?"), "{stdout}");
+    assert!(stdout.contains("Остаётся: tool-2.0"), "{stdout}");
+    assert!(home.path().join("vers/tool-1.0/blob").exists());
+}

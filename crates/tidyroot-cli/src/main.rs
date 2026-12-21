@@ -279,6 +279,9 @@ fn print_item(f: &Finding, lang: Lang) {
         let vars: String = env.iter().map(|(k, v)| format!("{k}={v} ")).collect();
         println!("      $ {vars}{program} {}", args.join(" "));
     }
+    for d in &f.detail {
+        println!("      {}", d.get(lang));
+    }
 }
 
 fn print_group(header: &str, items: &[&Finding], lang: Lang) {
