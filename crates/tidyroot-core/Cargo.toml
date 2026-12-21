@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+jwalk = "0.9.0"
 serde = { version = "1.0.230", features = ["derive"] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 toml = "1.2.3"
