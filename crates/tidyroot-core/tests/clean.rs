@@ -767,7 +767,7 @@ fn docker_finding(key: &str, args: &[&str], bytes: u64, detail: &[&str]) -> Find
         },
         bytes,
     );
-    f.detail = detail.iter().map(|d| d.to_string()).collect();
+    f.detail = detail.iter().map(|d| Localized::plain(*d)).collect();
     f
 }
 
@@ -912,6 +912,37 @@ fn revalidate_standalone_reads_live_state() {
         revalidate(&f, rule, &ctx),
         Err(SkipReason::Blocked(BlockReason::ProcessCheckUnavailable))
     );
+}
+
+#[test]
+fn block_reason_counts_use_label_form() {
+    let u = BlockReason::Uncommitted { files: 2 };
+    assert_eq!(u.message(Lang::En), "Uncommitted files: 2");
+    assert_eq!(u.message(Lang::Ru), "Незакоммиченных файлов: 2");
+    assert_eq!(u.message(Lang::Et), "Sissekandmata faile: 2");
+    let p = BlockReason::Unpushed { commits: 3 };
+    assert_eq!(p.message(Lang::Et), "Üles lükkamata commit'e: 3");
+}
+
+#[test]
+fn every_block_reason_is_translated() {
+    let all = [
+        BlockReason::AppRunning { app: "X".into() },
+        BlockReason::Uncommitted { files: 1 },
+        BlockReason::Unpushed { commits: 1 },
+        BlockReason::InUse { pid: 1 },
+        BlockReason::NoAccess,
+        BlockReason::NotWritable,
+        BlockReason::Protected,
+        BlockReason::ProcessCheckUnavailable,
+        BlockReason::RuleMismatch,
+        BlockReason::ChangedSinceScan,
+    ];
+    for b in all {
+        let en = b.message(Lang::En);
+        assert_ne!(en, b.message(Lang::Ru), "{b:?}");
+        assert_ne!(en, b.message(Lang::Et), "{b:?}");
+    }
 }
 
 #[test]

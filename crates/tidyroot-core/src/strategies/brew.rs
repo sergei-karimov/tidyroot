@@ -1,6 +1,7 @@
 //! Homebrew strategy: the download cache, cleaned by `brew cleanup`.
 
 use crate::finding::{Action, Finding, ScanCtx, ScanEvent};
+use crate::i18n::Localized;
 use crate::protected::is_protected;
 use crate::rules::{Risk, Rule};
 use crate::size::allocated_size;
@@ -53,7 +54,7 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         title: rule.title.clone(),
         description: rule.description.clone(),
         after_delete: rule.after_delete.clone(),
-        detail: vec![path.display().to_string()],
+        detail: vec![Localized::plain(path.display().to_string())],
         bytes: size.bytes,
         size_partial: size.partial,
         blocked: None,

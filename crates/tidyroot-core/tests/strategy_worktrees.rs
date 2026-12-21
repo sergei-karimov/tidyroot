@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tidyroot_core::finding::{Action, BlockReason};
+use tidyroot_core::i18n::{Lang, Localized};
 use tidyroot_core::rules::{Risk, Rule, parse_rules};
 use tidyroot_core::strategies::worktrees::{self, block_for, find_repos, worktree_status};
 use tidyroot_core::testenv::FakeEnv;
@@ -96,14 +97,24 @@ fn config(fx: &Fx) -> Config {
 }
 
 fn run_scan(fx: &Fx, env: &dyn Env) -> (Vec<Finding>, Vec<String>) {
+    let (f, n) = run_scan_localized(fx, env);
+    (f, n.into_iter().map(|m| m.en).collect())
+}
+
+fn run_scan_localized(fx: &Fx, env: &dyn Env) -> (Vec<Finding>, Vec<Localized>) {
     let cfg = config(fx);
     let ctx = ScanCtx { env, config: &cfg };
     let (mut f, mut n) = (Vec::new(), Vec::new());
     worktrees::scan(&rule(), &ctx, &mut |e| match e {
         ScanEvent::Finding(x) => f.push(x),
-        ScanEvent::Notice { message, .. } => n.push(message.en),
+        ScanEvent::Notice { message, .. } => n.push(message),
     });
     (f, n)
+}
+
+/// True iff `f` has the detail line `line` in `lang`.
+fn has(f: &Finding, lang: Lang, line: &str) -> bool {
+    f.detail.iter().any(|d| d.get(lang) == line)
 }
 
 fn scan(fx: &Fx) -> Vec<Finding> {
@@ -122,8 +133,12 @@ fn clean_pushed_worktree_is_selectable_red() {
     assert_eq!(f[0].risk, Risk::Red);
     assert_eq!(f[0].blocked, None);
     assert!(!f[0].default_selected());
-    assert!(f[0].detail.contains(&"branch: feat".to_string()));
-    assert!(f[0].detail.contains(&"merged: yes".to_string()));
+    assert!(has(&f[0], Lang::En, "Branch: feat"), "{:?}", f[0].detail);
+    assert!(has(&f[0], Lang::Ru, "Ветка: feat"), "{:?}", f[0].detail);
+    assert!(has(&f[0], Lang::Et, "Haru: feat"), "{:?}", f[0].detail);
+    assert!(has(&f[0], Lang::En, "Merged into base: yes"));
+    assert!(has(&f[0], Lang::Ru, "Влита в основную ветку: да"));
+    assert!(has(&f[0], Lang::Et, "Ühendatud põhiharuga: jah"));
     match &f[0].action {
         Action::Worktree { repo, path } => {
             assert_eq!(path.canonicalize().unwrap(), wt.canonicalize().unwrap());
@@ -186,7 +201,9 @@ fn squash_merged_but_pushed_is_selectable() {
     assert_eq!(block_for(&st), None);
     let f = scan(&fx);
     assert_eq!(f[0].blocked, None);
-    assert!(f[0].detail.contains(&"merged: no".to_string()));
+    assert!(has(&f[0], Lang::En, "Merged into base: no"));
+    assert!(has(&f[0], Lang::Ru, "Влита в основную ветку: нет"));
+    assert!(has(&f[0], Lang::Et, "Ühendatud põhiharuga: ei"));
 }
 
 #[test]
@@ -202,8 +219,10 @@ fn ignored_env_file_listed() {
     fs::write(wt.join("target/x"), "x").unwrap();
     let f = scan(&fx);
     assert_eq!(f[0].blocked, None);
-    assert!(f[0].detail.contains(&"ignored: .env".to_string()));
-    assert!(!f[0].detail.iter().any(|d| d.contains("target")));
+    assert!(has(&f[0], Lang::En, "Ignored by git: .env"));
+    assert!(has(&f[0], Lang::Ru, "Игнорируется git: .env"));
+    assert!(has(&f[0], Lang::Et, "Giti poolt ignoreeritud: .env"));
+    assert!(!f[0].detail.iter().any(|d| d.en.contains("target")));
 }
 
 #[test]
@@ -274,6 +293,37 @@ fn failing_git_status_yields_notice_and_no_finding() {
     assert_eq!(n.len(), 1);
     assert!(n[0].contains("wt"), "{}", n[0]);
     assert!(worktree_status(&env, &wt, &fx.repo).is_err());
+    let (_, n) = run_scan_localized(&fx, &env);
+    let (ru, et) = (n[0].get(Lang::Ru), n[0].get(Lang::Et));
+    assert!(
+        ru.starts_with("Worktree ") && ru.contains("пропущен"),
+        "{ru}"
+    );
+    assert!(et.starts_with("Worktree ") && et.contains("vahele"), "{et}");
+}
+
+#[test]
+fn unlistable_repo_notice_is_localized() {
+    let fx = setup();
+    fx.pushed_worktree("wt");
+    let repo = fx.repo.display().to_string();
+    let env = FakeEnv::new(fx.h()).with_command(
+        "git",
+        &["-C", &repo, "worktree", "list"],
+        CmdOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: "boom".into(),
+        },
+    );
+    let (f, n) = run_scan_localized(&fx, &env);
+    assert!(f.is_empty());
+    assert_eq!(n.len(), 1);
+    assert!(
+        n[0].get(Lang::Ru).starts_with("Пропущены worktree"),
+        "{n:?}"
+    );
+    assert!(n[0].get(Lang::Et).contains("jäeti vahele"), "{n:?}");
 }
 
 #[test]
@@ -436,7 +486,9 @@ fn detached_head_pushed_selectable_new_commit_blocked() {
     git(fx.h(), &wt, &["checkout", "--detach"]);
     let f = scan(&fx);
     assert_eq!(f[0].blocked, None);
-    assert!(f[0].detail.contains(&"branch: (detached)".to_string()));
+    assert!(has(&f[0], Lang::En, "Branch: (detached HEAD)"));
+    assert!(has(&f[0], Lang::Ru, "Ветка: (отсоединённый HEAD)"));
+    assert!(has(&f[0], Lang::Et, "Haru: (lahtine HEAD)"));
     fs::write(wt.join("a.txt"), "x").unwrap();
     git(fx.h(), &wt, &["add", "."]);
     git(fx.h(), &wt, &["commit", "-m", "d"]);
@@ -473,6 +525,10 @@ fn unknown_branch_and_fetch_are_reported_as_unknown() {
         );
     let (f, n) = run_scan(&fx, &env);
     assert!(n.is_empty());
-    assert!(f[0].detail.contains(&"branch: unknown".to_string()));
-    assert!(f[0].detail.contains(&"last fetch: unknown".to_string()));
+    assert!(has(&f[0], Lang::En, "Branch: unknown"), "{:?}", f[0].detail);
+    assert!(has(&f[0], Lang::En, "Last fetch: unknown"));
+    assert!(has(&f[0], Lang::Ru, "Ветка: неизвестно"));
+    assert!(has(&f[0], Lang::Ru, "Последний git fetch: неизвестно"));
+    assert!(has(&f[0], Lang::Et, "Haru: teadmata"));
+    assert!(has(&f[0], Lang::Et, "Viimane git fetch: teadmata"));
 }

@@ -3,7 +3,7 @@
 
 use crate::env::Env;
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
-use crate::i18n::Localized;
+use crate::i18n::{Localized, never, unknown};
 use crate::protected::is_protected;
 use crate::rules::{Kind, Risk, Rule};
 use crate::size::allocated_size;
@@ -304,6 +304,18 @@ pub(crate) fn format_date(t: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// The detail line listing an ignored, non-artifact file `p` (lost with the worktree).
+pub(crate) fn ignored_detail(p: &str) -> Localized {
+    Localized::labeled(
+        &Localized::new(
+            "Ignored by git",
+            "Игнорируется git",
+            "Giti poolt ignoreeritud",
+        ),
+        &Localized::plain(p),
+    )
+}
+
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
     if !matches!(rule.kind, Kind::GitWorktrees) {
         return;
@@ -319,11 +331,11 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             .unwrap_or(p);
         r.display().to_string()
     };
-    let notice = |out: &mut dyn FnMut(ScanEvent), msg: String| {
+    let notice = |out: &mut dyn FnMut(ScanEvent), message: Localized| {
         out(ScanEvent::Notice {
             rule_id: rule.id.clone(),
             category: rule.category,
-            message: Localized::en(msg),
+            message,
         });
     };
     let mut seen = HashSet::new();
@@ -331,7 +343,15 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         let worktrees = match list_worktrees(env, &repo) {
             Ok(w) => w,
             Err(e) => {
-                notice(out, format!("Skipped worktrees of {}: {e}", repo.display()));
+                let r = repo.display();
+                notice(
+                    out,
+                    Localized::new(
+                        format!("Skipped worktrees of {r}: {e}"),
+                        format!("Пропущены worktree репозитория {r}: {e}"),
+                        format!("Repositooriumi {r} worktree'd jäeti vahele: {e}"),
+                    ),
+                );
                 continue;
             }
         };
@@ -347,47 +367,61 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             let status = match worktree_status(env, &wt, &repo) {
                 Ok(s) => s,
                 Err(e) => {
+                    let w = wt.display();
                     notice(
                         out,
-                        format!(
-                            "Skipped worktree {}: cannot verify it is safe ({e})",
-                            wt.display()
+                        Localized::new(
+                            format!("Skipped worktree {w}: cannot verify it is safe ({e})"),
+                            format!(
+                                "Worktree {w} пропущен: не удалось проверить, что удаление безопасно ({e})"
+                            ),
+                            format!(
+                                "Worktree {w} jäeti vahele: ei saa kontrollida, et kustutamine on ohutu ({e})"
+                            ),
                         ),
                     );
                     continue;
                 }
             };
             let mut detail = vec![
-                format!(
-                    "branch: {}",
-                    match (&status.branch, status.branch_known) {
-                        (Some(b), _) => b.as_str(),
-                        (None, true) => "(detached)",
-                        (None, false) => "unknown",
-                    }
+                Localized::labeled(
+                    &Localized::new("Branch", "Ветка", "Haru"),
+                    &match (&status.branch, status.branch_known) {
+                        (Some(b), _) => Localized::plain(b.as_str()),
+                        (None, true) => Localized::new(
+                            "(detached HEAD)",
+                            "(отсоединённый HEAD)",
+                            "(lahtine HEAD)",
+                        ),
+                        (None, false) => unknown(),
+                    },
                 ),
-                format!(
-                    "merged: {}",
-                    match status.merged_into_base {
-                        Some(true) => "yes",
-                        Some(false) => "no",
-                        None => "unknown",
-                    }
+                Localized::labeled(
+                    &Localized::new(
+                        "Merged into base",
+                        "Влита в основную ветку",
+                        "Ühendatud põhiharuga",
+                    ),
+                    &match status.merged_into_base {
+                        Some(true) => Localized::new("yes", "да", "jah"),
+                        Some(false) => Localized::new("no", "нет", "ei"),
+                        None => unknown(),
+                    },
                 ),
-                format!(
-                    "last fetch: {}",
-                    match (status.last_fetch, status.last_fetch_known) {
-                        (Some(t), _) => format_date(t),
-                        (None, true) => "never".to_string(),
-                        (None, false) => "unknown".to_string(),
-                    }
+                Localized::labeled(
+                    &Localized::new("Last fetch", "Последний git fetch", "Viimane git fetch"),
+                    &match (status.last_fetch, status.last_fetch_known) {
+                        (Some(t), _) => Localized::plain(format_date(t)),
+                        (None, true) => never(),
+                        (None, false) => unknown(),
+                    },
                 ),
             ];
             detail.extend(
                 status
                     .ignored_non_artifacts
                     .iter()
-                    .map(|p| format!("ignored: {p}")),
+                    .map(|p| ignored_detail(p)),
             );
             let size = allocated_size(&wt);
             out(ScanEvent::Finding(Finding {

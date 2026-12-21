@@ -41,6 +41,30 @@ impl Localized {
         }
     }
 
+    /// The same text in all three languages.
+    pub fn new(en: impl Into<String>, ru: impl Into<String>, et: impl Into<String>) -> Self {
+        Localized {
+            en: en.into(),
+            ru: Some(ru.into()),
+            et: Some(et.into()),
+        }
+    }
+
+    /// A value shown as is in every language: a path, a name, a date.
+    pub fn plain(value: impl Into<String>) -> Self {
+        Localized::en(value)
+    }
+
+    /// `"{label}: {value}"` in each language.
+    pub fn labeled(label: &Localized, value: &Localized) -> Self {
+        let f = |l: Lang| format!("{}: {}", label.get(l), value.get(l));
+        Localized {
+            en: f(Lang::En),
+            ru: Some(f(Lang::Ru)),
+            et: Some(f(Lang::Et)),
+        }
+    }
+
     /// Returns the text in `lang`, falling back to English when missing.
     pub fn get(&self, lang: Lang) -> &str {
         let text = match lang {
@@ -50,6 +74,16 @@ impl Localized {
         };
         text.unwrap_or(&self.en)
     }
+}
+
+/// The value "unknown" in detail lines.
+pub(crate) fn unknown() -> Localized {
+    Localized::new("unknown", "неизвестно", "teadmata")
+}
+
+/// The value "never" in detail lines.
+pub(crate) fn never() -> Localized {
+    Localized::new("never", "никогда", "mitte kunagi")
 }
 
 /// Parses `defaults read -g AppleLanguages` output; the first supported language wins, else English.

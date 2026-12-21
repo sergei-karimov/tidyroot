@@ -1,6 +1,7 @@
 //! Applications not opened for a long time, plus their leftovers.
 
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
+use crate::i18n::{Localized, never};
 use crate::paths::{expand, inside_without_symlinks};
 use crate::protected::{is_deletable_app_bundle, is_protected};
 use crate::rules::{Kind, Risk, Rule};
@@ -98,10 +99,10 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             title: rule.title.clone(),
             description: rule.description.clone(),
             after_delete: rule.after_delete.clone(),
-            detail: vec![match last_used {
-                Some(t) => format!("last used: {}", format_date(t)),
-                None => "last used: never".to_string(),
-            }],
+            detail: vec![Localized::labeled(
+                &Localized::new("Last used", "Последний запуск", "Viimati kasutatud"),
+                &last_used.map_or_else(never, |t| Localized::plain(format_date(t))),
+            )],
             bytes,
             size_partial: partial,
             blocked,

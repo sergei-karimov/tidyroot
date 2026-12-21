@@ -25,8 +25,8 @@ id = "git-worktrees"
 category = "projects"
 risk = "red"
 title = { en = "Git worktrees", ru = "Git worktree", et = "Git worktree'id" }
-description = { en = "Extra working copies of your repositories created with git worktree. Only copies with no uncommitted and no unpushed changes can be selected; the rest are shown as blocked.", ru = "Дополнительные рабочие копии репозиториев, созданные командой git worktree. Выбрать можно только копии без незакоммиченных и незапушенных изменений, остальные показаны как заблокированные.", et = "Repositooriumide lisatöökoopiad, mis on loodud käsuga git worktree. Valida saab ainult need, kus pole sisse kandmata ega üleslaadimata muudatusi; ülejäänud on näidatud blokeeritutena." }
-after_delete = { en = "The folder goes to the Trash and the worktree is removed from git. The branch and all pushed commits stay in the repository.", ru = "Папка уходит в Корзину, worktree удаляется из git. Ветка и все отправленные коммиты остаются в репозитории.", et = "Kaust liigub prügikasti ja worktree eemaldatakse gitist. Haru ja kõik üleslaaditud commit'id jäävad repositooriumisse." }
+description = { en = "Extra working copies of your repositories created with git worktree. Only copies with no uncommitted and no unpushed changes can be selected; the rest are shown as blocked.", ru = "Дополнительные рабочие копии репозиториев, созданные командой git worktree. Выбрать можно только копии без незакоммиченных и незапушенных изменений, остальные показаны как заблокированные.", et = "Repositooriumide lisatöökoopiad, mis on loodud käsuga git worktree. Valida saab ainult need, kus pole sissekandmata ega üles lükkamata muudatusi; ülejäänud on näidatud blokeeritutena." }
+after_delete = { en = "The folder goes to the Trash and the worktree is removed from git. The branch and all pushed commits stay in the repository.", ru = "Папка уходит в Корзину, worktree удаляется из git. Ветка и все отправленные коммиты остаются в репозитории.", et = "Kaust liigub prügikasti ja worktree eemaldatakse gitist. Haru ja kõik üles lükatud commit'id jäävad repositooriumisse." }
 
 [rule.kind]
 type = "git_worktrees"

@@ -1,6 +1,7 @@
 //! Project artifacts strategy: build output dirs (`target`, `node_modules`, ...) next to project markers.
 
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
+use crate::i18n::Localized;
 use crate::paths::inside_without_symlinks;
 use crate::protected::is_protected;
 use crate::rules::{ArtifactSpec, Kind, Rule};
@@ -176,7 +177,7 @@ impl Walk<'_> {
             title: rule.title.clone(),
             description: rule.description.clone(),
             after_delete: rule.after_delete.clone(),
-            detail: vec![rel(parent).display().to_string()],
+            detail: vec![Localized::plain(rel(parent).display().to_string())],
             bytes,
             size_partial,
             blocked,

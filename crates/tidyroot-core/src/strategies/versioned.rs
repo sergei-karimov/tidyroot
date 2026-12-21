@@ -1,6 +1,7 @@
 //! Versioned strategy: keep the current/newest version of each group, trash the rest.
 
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
+use crate::i18n::Localized;
 use crate::paths::expand;
 use crate::protected::is_protected;
 use crate::rules::{Keep, Kind, Rule};
@@ -229,7 +230,10 @@ fn scan_parent(
                 title: rule.title.clone(),
                 description: rule.description.clone(),
                 after_delete: rule.after_delete.clone(),
-                detail: vec![format!("kept: {kept_name}")],
+                detail: vec![Localized::labeled(
+                    &Localized::new("Kept", "Остаётся", "Jääb alles"),
+                    &Localized::plain(kept_name.as_str()),
+                )],
                 bytes,
                 size_partial,
                 blocked,

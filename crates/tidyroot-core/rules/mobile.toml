@@ -3,7 +3,7 @@ id = "android-sdk"
 category = "mobile"
 risk = "yellow"
 title = { en = "Android SDK", ru = "Android SDK", et = "Android SDK" }
-description = { en = "The Android SDK in ~/Library/Android/sdk: platforms, build tools, system images and emulator. Often tens of GB. Deleting all of it is rarely what you want.", ru = "Android SDK в ~/Library/Android/sdk: платформы, build-tools, образы систем и эмулятор. Часто десятки ГБ. Удалять всё целиком нужно редко.", et = "Android SDK kaustas ~/Library/Android/sdk: platvormid, ehitustööriistad, süsteemikujutised ja emulaator. Sageli kümneid GB. Kogu SDK kustutamine on harva see, mida vaja." }
+description = { en = "The Android SDK in ~/Library/Android/sdk: platforms, build tools, system images and emulator. Often tens of GB. Deleting all of it is rarely what you want.", ru = "Android SDK в ~/Library/Android/sdk: платформы, build-tools, образы систем и эмулятор. Часто десятки ГБ. Удалять всё целиком нужно редко.", et = "Android SDK kaustas ~/Library/Android/sdk: platvormid, ehitustööriistad, süsteemitõmmised ja emulaator. Sageli kümneid GB. Kogu SDK kustutamine on harva see, mida vaja." }
 after_delete = { en = "Android Studio offers to download the needed SDK parts again (tens of GB, needs internet). Android builds will not work until then. Quit Android Studio first.", ru = "Android Studio предложит скачать нужные части SDK заново (десятки ГБ, нужен интернет). До этого сборка Android работать не будет. Сначала закройте Android Studio.", et = "Android Studio pakub vajalikud SDK osad uuesti alla laadida (kümneid GB, vaja on internetti). Seni Androidi ehitus ei tööta. Sulge kõigepealt Android Studio." }
 detect = { paths = ["~/Library/Android/sdk"] }
 running_apps = ["Android Studio"]

@@ -1,6 +1,7 @@
 //! VS Code extension directories that are obsolete or unreferenced.
 
 use crate::finding::{Action, Finding, ScanCtx, ScanEvent};
+use crate::i18n::Localized;
 use crate::paths::expand;
 use crate::protected::is_protected;
 use crate::rules::{Kind, Rule};
@@ -82,11 +83,12 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             continue;
         }
         let key = dir.strip_prefix(home).unwrap_or(&dir);
-        let mut detail: Vec<String> = stale
+        let mut names: Vec<String> = stale
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .collect();
-        detail.sort();
+        names.sort();
+        let detail = names.into_iter().map(Localized::plain).collect();
         out(ScanEvent::Finding(Finding {
             id: format!("{}:{}", rule.id, key.display()),
             rule_id: rule.id.clone(),

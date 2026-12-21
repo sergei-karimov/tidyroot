@@ -1,9 +1,15 @@
 use std::fs;
 use std::path::Path;
+use tidyroot_core::i18n::Lang;
 use tidyroot_core::rules::{Rule, parse_rules};
 use tidyroot_core::strategies::artifacts;
 use tidyroot_core::testenv::FakeEnv;
 use tidyroot_core::{Config, Finding, ScanCtx, ScanEvent};
+
+/// The detail lines of `f` in `lang`.
+fn lines(f: &Finding, lang: Lang) -> Vec<String> {
+    f.detail.iter().map(|d| d.get(lang).to_string()).collect()
+}
 
 fn rule(specs: &str) -> Rule {
     let src = format!(
@@ -62,7 +68,7 @@ fn finds_rust_target_with_marker() {
     let found = scan(&rule(RUST), home.path());
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, "proj:source/repos/demo/target");
-    assert_eq!(found[0].detail, vec!["source/repos/demo".to_string()]);
+    assert_eq!(lines(&found[0], Lang::Et), ["source/repos/demo"]);
     assert!(found[0].bytes > 0);
     assert!(found[0].last_modified.is_some());
 }

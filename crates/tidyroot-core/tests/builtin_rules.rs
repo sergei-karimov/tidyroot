@@ -183,3 +183,34 @@ fn edition_leftover_globs_do_not_overlap() {
         }
     }
 }
+
+/// Estonian words replaced by the one term used everywhere: `tõmmis` (image),
+/// `sissekandmata` (uncommitted), `üles lükkamata` (unpushed).
+const ET_RETIRED: [&str; 6] = [
+    "kujutis",
+    "pilt",
+    "pildi",
+    "sisse kandmata",
+    "sisestamata",
+    "üleslaadi",
+];
+
+#[test]
+fn estonian_terms_are_consistent() {
+    for r in Catalog::builtin().rules {
+        for l in [&r.title, &r.description, &r.after_delete] {
+            let et = l.et.as_deref().unwrap_or_default().to_lowercase();
+            for w in ET_RETIRED {
+                assert!(!et.contains(w), "{}: {w:?} in {et:?}", r.id);
+            }
+        }
+    }
+}
+
+#[test]
+fn docker_description_matches_image_prune_all() {
+    let c = Catalog::builtin();
+    let d = &c.get("docker").unwrap().description.en;
+    assert!(!d.contains("dangling"), "{d}");
+    assert!(d.contains("unused images"), "{d}");
+}

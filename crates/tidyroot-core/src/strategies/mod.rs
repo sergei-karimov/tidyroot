@@ -10,6 +10,7 @@ pub mod worktrees;
 
 use crate::env::Env;
 use crate::finding::{BlockReason, ScanCtx, ScanEvent};
+use crate::i18n::Localized;
 use crate::rules::{Kind, Rule};
 use std::path::Path;
 
@@ -31,7 +32,7 @@ pub fn revalidate_command(
     env: &dyn Env,
     program: &str,
     args: &[String],
-    detail: &[String],
+    detail: &[Localized],
 ) -> Option<BlockReason> {
     match rule.kind {
         Kind::Docker if program == "docker" => docker::revalidate_command(env, args, detail),

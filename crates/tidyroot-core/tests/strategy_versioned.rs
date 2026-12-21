@@ -1,9 +1,15 @@
 use std::fs;
 use std::path::Path;
+use tidyroot_core::i18n::Lang;
 use tidyroot_core::rules::{Rule, parse_rules};
 use tidyroot_core::strategies::versioned::{self, compare_versions};
 use tidyroot_core::testenv::FakeEnv;
 use tidyroot_core::{Config, Finding, ScanCtx, ScanEvent};
+
+/// The detail lines of `f` in `lang`.
+fn lines(f: &Finding, lang: Lang) -> Vec<String> {
+    f.detail.iter().map(|d| d.get(lang).to_string()).collect()
+}
 
 fn rule(parents: &str, keep: &str, group_by: Option<&str>) -> Rule {
     let gb = group_by
@@ -76,7 +82,9 @@ fn keeps_current_symlink_target() {
         ids(&f),
         vec![format!("v:.codex/packages/standalone/releases/{A}")]
     );
-    assert_eq!(f[0].detail, vec![format!("kept: {B}")]);
+    assert_eq!(lines(&f[0], Lang::En), [format!("Kept: {B}")]);
+    assert_eq!(lines(&f[0], Lang::Ru), [format!("Остаётся: {B}")]);
+    assert_eq!(lines(&f[0], Lang::Et), [format!("Jääb alles: {B}")]);
     assert!(f[0].bytes > 0);
 }
 

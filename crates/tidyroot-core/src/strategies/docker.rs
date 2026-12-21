@@ -84,29 +84,29 @@ fn texts(key: &str) -> (Localized, Localized, Localized) {
             loc(
                 "Cached layers from image builds. Docker prunes all of it.",
                 "Кэшированные слои сборки образов. Docker удалит весь кэш.",
-                "Piltide ehitamisel vahemällu salvestatud kihid. Docker kustutab kogu vahemälu.",
+                "Tõmmiste ehitamisel vahemällu salvestatud kihid. Docker kustutab kogu vahemälu.",
             ),
             loc(
                 "The next image build is slower because layers are rebuilt.",
                 "Следующая сборка образов будет медленнее: слои пересоберутся.",
-                "Järgmine pildi ehitus on aeglasem, sest kihid ehitatakse uuesti.",
+                "Järgmine tõmmiste ehitamine on aeglasem, sest kihid ehitatakse uuesti.",
             ),
         ),
         "images" => (
             loc(
                 "Unused Docker images",
                 "Неиспользуемые образы Docker",
-                "Kasutamata Dockeri pildid",
+                "Kasutamata Dockeri tõmmised",
             ),
             loc(
                 "Images not used by any container. Docker prunes all of them, including tagged ones.",
                 "Образы, которые не использует ни один контейнер. Docker удалит все, включая с тегами.",
-                "Pildid, mida ükski konteiner ei kasuta. Docker kustutab kõik, ka sildistatud.",
+                "Tõmmised, mida ükski konteiner ei kasuta. Docker kustutab kõik, ka sildistatud.",
             ),
             loc(
                 "Images are downloaded or rebuilt again when needed.",
                 "Образы скачаются или соберутся заново, когда понадобятся.",
-                "Pildid laaditakse uuesti alla või ehitatakse uuesti, kui neid vaja on.",
+                "Tõmmised laaditakse uuesti alla või ehitatakse uuesti, kui neid vaja on.",
             ),
         ),
         "containers" => (
@@ -188,7 +188,11 @@ fn dangling_volumes(env: &dyn Env) -> Option<Vec<String>> {
 /// Re-check of a docker command right before it runs: the volume prune is
 /// refused if any volume it would remove now was not shown at scan (`shown`),
 /// or if the volume list cannot be read.
-pub fn revalidate_command(env: &dyn Env, args: &[String], shown: &[String]) -> Option<BlockReason> {
+pub fn revalidate_command(
+    env: &dyn Env,
+    args: &[String],
+    shown: &[Localized],
+) -> Option<BlockReason> {
     if !VOLUME_PRUNE
         .iter()
         .copied()
@@ -198,7 +202,7 @@ pub fn revalidate_command(env: &dyn Env, args: &[String], shown: &[String]) -> O
     }
     match dangling_volumes(env) {
         None => Some(BlockReason::NoAccess),
-        Some(live) if live.iter().any(|v| !shown.contains(v)) => {
+        Some(live) if live.iter().any(|v| !shown.iter().any(|s| s.en == *v)) => {
             Some(BlockReason::ChangedSinceScan)
         }
         Some(_) => None,
@@ -264,7 +268,11 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
     }
     for (g, bytes) in reclaimable {
         let detail = if g.key == "volumes" {
-            dangling_volumes(env).unwrap_or_default()
+            dangling_volumes(env)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Localized::plain)
+                .collect()
         } else {
             Vec::new()
         };

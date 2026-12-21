@@ -1,10 +1,16 @@
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
+use tidyroot_core::i18n::Lang;
 use tidyroot_core::rules::{Risk, Rule, parse_rules};
 use tidyroot_core::strategies::{unused_apps, vscode};
 use tidyroot_core::testenv::FakeEnv;
 use tidyroot_core::{Action, BlockReason, Config, Finding, ScanCtx, ScanEvent};
+
+/// The detail lines of `f` in `lang`.
+fn lines(f: &Finding, lang: Lang) -> Vec<String> {
+    f.detail.iter().map(|d| d.get(lang).to_string()).collect()
+}
 
 const DAY: Duration = Duration::from_secs(86400);
 
@@ -70,7 +76,7 @@ fn vscode_stale_versions_listed_in_obsolete_and_unreferenced() {
     assert_eq!(found.len(), 1);
     let f = &found[0];
     assert_eq!(f.id, "r1:.vscode/extensions");
-    assert_eq!(f.detail, vec!["a-1.0".to_string()]);
+    assert_eq!(lines(f, Lang::En), ["a-1.0"]);
     assert!(f.bytes > 0);
     assert_eq!(f.risk, Risk::Green);
     assert_eq!(
@@ -85,17 +91,14 @@ fn vscode_stale_versions_listed_in_obsolete_and_unreferenced() {
 fn vscode_unreferenced_dir_is_stale_without_obsolete_file() {
     let (_h, env) = vscode_setup(Some(r#"[{"relativeLocation":"a-2.0"}]"#), None);
     let found = run(vscode::scan, &rule(VS), &env);
-    assert_eq!(
-        found[0].detail,
-        vec!["a-1.0".to_string(), "b-1.0".to_string()]
-    );
+    assert_eq!(lines(&found[0], Lang::En), ["a-1.0", "b-1.0"]);
 }
 
 #[test]
 fn vscode_never_trashes_referenced_even_if_obsolete() {
     let (_h, env) = vscode_setup(Some(MANIFEST), Some(r#"{"b-1.0":true,"a-1.0":true}"#));
     let found = run(vscode::scan, &rule(VS), &env);
-    assert_eq!(found[0].detail, vec!["a-1.0".to_string()]);
+    assert_eq!(lines(&found[0], Lang::En), ["a-1.0"]);
 }
 
 #[test]
@@ -117,7 +120,7 @@ fn vscode_ignores_symlinks_and_dot_entries() {
     mkext(&ext, ".hidden-1.0");
     std::os::unix::fs::symlink(ext.join("a-2.0"), ext.join("link-1.0")).unwrap();
     let f = &run(vscode::scan, &rule(VS), &env)[0];
-    assert_eq!(f.detail, vec!["a-1.0".to_string()]);
+    assert_eq!(lines(f, Lang::En), ["a-1.0"]);
 }
 
 const APP_RULE: &str = r#"type = "unused_apps", apps = [{ name = "GoLand", bundle = "GoLand.app", leftovers = ["~/Library/Logs/JetBrains/GoLand*"] }]"#;
@@ -153,7 +156,25 @@ fn unused_app_older_than_threshold() {
     assert_eq!(f.blocked, None);
     assert!(f.last_modified.is_some());
     assert_eq!(f.detail.len(), 1);
-    assert!(f.detail[0].starts_with("last used: 20"), "{:?}", f.detail);
+    assert!(
+        f.detail[0].en.starts_with("Last used: 20"),
+        "{:?}",
+        f.detail
+    );
+    assert!(
+        f.detail[0]
+            .get(Lang::Ru)
+            .starts_with("Последний запуск: 20"),
+        "{:?}",
+        f.detail
+    );
+    assert!(
+        f.detail[0]
+            .get(Lang::Et)
+            .starts_with("Viimati kasutatud: 20"),
+        "{:?}",
+        f.detail
+    );
     assert_eq!(
         f.action,
         Action::Trash {
@@ -175,7 +196,12 @@ fn recently_used_app_skipped() {
 fn never_used_app_is_unused() {
     let (_h, _a, env) = app_setup(None);
     let found = run(unused_apps::scan, &rule(APP_RULE), &env);
-    assert_eq!(found[0].detail, vec!["last used: never".to_string()]);
+    assert_eq!(lines(&found[0], Lang::En), ["Last used: never"]);
+    assert_eq!(lines(&found[0], Lang::Ru), ["Последний запуск: никогда"]);
+    assert_eq!(
+        lines(&found[0], Lang::Et),
+        ["Viimati kasutatud: mitte kunagi"]
+    );
     assert_eq!(found[0].last_modified, None);
 }
 
@@ -206,7 +232,7 @@ fn vscode_location_only_manifest_keeps_referenced() {
         None,
     );
     let found = run(vscode::scan, &rule(VS), &env);
-    assert_eq!(found[0].detail, vec!["a-1.0".to_string()]);
+    assert_eq!(lines(&found[0], Lang::En), ["a-1.0"]);
 }
 
 #[test]

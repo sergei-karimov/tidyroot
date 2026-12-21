@@ -158,7 +158,7 @@ fn block_reason_messages_localized() {
     );
     assert_eq!(
         BlockReason::Uncommitted { files: 3 }.message(Lang::Ru),
-        "3 незакоммиченных файлов"
+        "Незакоммиченных файлов: 3"
     );
     assert_eq!(
         BlockReason::Unpushed { commits: 2 }.message(Lang::En),

@@ -7,6 +7,11 @@ use tidyroot_core::strategies::{brew, docker, ollama};
 use tidyroot_core::testenv::FakeEnv;
 use tidyroot_core::{Action, Config, Finding, ScanCtx, ScanEvent};
 
+/// The detail lines of `f` in `lang`.
+fn lines(f: &Finding, lang: Lang) -> Vec<String> {
+    f.detail.iter().map(|d| d.get(lang).to_string()).collect()
+}
+
 fn rule(id: &str, kind: &str) -> Rule {
     let src = format!(
         r#"[[rule]]
@@ -105,6 +110,7 @@ fn docker_groups_with_risks() {
     let by = |id: &str| f.iter().find(|x| x.id == id).unwrap();
     assert_eq!(f.len(), 3);
     let img = by("docker:images");
+    assert_eq!(img.title.get(Lang::Et), "Kasutamata Dockeri tõmmised");
     assert_eq!((img.risk, img.bytes), (Risk::Yellow, 1_000_000_000));
     assert_eq!(
         img.action,
@@ -126,7 +132,7 @@ fn docker_groups_with_risks() {
     );
     let vol = by("docker:volumes");
     assert_eq!((vol.risk, vol.bytes), (Risk::Red, 500_000_000));
-    assert_eq!(vol.detail, vec!["vol_a", "vol_b"]);
+    assert_eq!(lines(vol, Lang::Ru), ["vol_a", "vol_b"]);
     assert_eq!(
         vol.action,
         Action::Command {
@@ -137,6 +143,10 @@ fn docker_groups_with_risks() {
     );
     assert!(f.iter().all(|x| x.id != "docker:containers"));
     for x in &f {
+        for l in [&x.title, &x.description, &x.after_delete] {
+            let et = l.get(Lang::Et).to_lowercase();
+            assert!(!et.contains("pilt") && !et.contains("pildi"), "{et}");
+        }
         assert!(x.title.ru.is_some() && x.title.et.is_some());
         assert!(x.description.ru.is_some() && x.description.et.is_some());
         assert!(x.after_delete.ru.is_some() && x.after_delete.et.is_some());

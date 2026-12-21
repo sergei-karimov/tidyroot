@@ -35,7 +35,7 @@ id = "claude-vm-bundle"
 category = "ai_tools"
 risk = "yellow"
 title = { en = "Claude local agent VM", ru = "Виртуальная машина локального агента Claude", et = "Claude'i kohaliku agendi virtuaalmasin" }
-description = { en = "The virtual machine image that the Claude app uses to run agents locally. It takes about 7 GB.", ru = "Образ виртуальной машины, в которой приложение Claude запускает агентов локально. Занимает около 7 ГБ.", et = "Virtuaalmasina kujutis, milles Claude'i rakendus kohalikke agente käivitab. Võtab umbes 7 GB." }
+description = { en = "The virtual machine image that the Claude app uses to run agents locally. It takes about 7 GB.", ru = "Образ виртуальной машины, в которой приложение Claude запускает агентов локально. Занимает около 7 ГБ.", et = "Virtuaalmasina tõmmis, milles Claude'i rakendus kohalikke agente käivitab. Võtab umbes 7 GB." }
 after_delete = { en = "Downloaded again (about 7 GB) the next time you run a local agent. Quit Claude first.", ru = "Скачается заново (около 7 ГБ) при следующем запуске локального агента. Сначала закройте Claude.", et = "Laaditakse uuesti alla (umbes 7 GB), kui järgmine kord kohalikku agenti käivitad. Sulge kõigepealt Claude." }
 detect = { paths = ["~/Library/Application Support/Claude/vm_bundles"] }
 running_apps = ["Claude"]

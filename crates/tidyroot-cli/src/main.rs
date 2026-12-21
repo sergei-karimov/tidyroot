@@ -199,7 +199,7 @@ fn scan_cmd(app: &App, json: bool) -> Result<i32> {
             f.id
         );
         for d in &f.detail {
-            println!("      {d}");
+            println!("      {}", d.get(app.lang));
         }
         if let Some(b) = &f.blocked {
             println!("      ⛔ {}", b.message(app.lang));
