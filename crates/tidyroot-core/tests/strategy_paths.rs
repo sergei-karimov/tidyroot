@@ -161,8 +161,16 @@ fn block_reason_messages_localized() {
         "3 незакоммиченных файлов"
     );
     assert_eq!(
+        BlockReason::Unpushed { commits: 2 }.message(Lang::En),
+        "Unpushed commits: 2"
+    );
+    assert_eq!(
         BlockReason::Unpushed { commits: 2 }.message(Lang::Ru),
-        "2 коммитов не запушены"
+        "Не отправлено коммитов: 2"
+    );
+    assert_eq!(
+        BlockReason::Unpushed { commits: 2 }.message(Lang::Et),
+        "Üles lükkamata commit'e: 2"
     );
     assert_eq!(
         BlockReason::AppRunning { app: "X".into() }.message(Lang::Et),
