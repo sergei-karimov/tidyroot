@@ -36,7 +36,7 @@ pub struct CleanReport {
 /// docker prunes keep their fixed order (volumes first, containers last).
 fn rank(f: &Finding) -> (u8, usize, Reverse<u64>) {
     match &f.action {
-        Action::Command { program, args } => {
+        Action::Command { program, args, .. } => {
             (0, docker::clean_order(program, args), Reverse(f.bytes))
         }
         Action::Worktree { .. } => (1, 0, Reverse(f.bytes)),
@@ -129,8 +129,9 @@ impl Run<'_> {
         ctx: &ScanCtx,
         program: &str,
         args: &[&str],
+        envs: &[(&str, &str)],
     ) -> Result<(), String> {
-        let (success, stderr) = match ctx.env.run(program, args, None) {
+        let (success, stderr) = match ctx.env.run_env(program, args, None, envs) {
             Ok(out) => (out.success, out.stderr),
             Err(e) => (false, e.to_string()),
         };
@@ -140,6 +141,10 @@ impl Run<'_> {
                 finding_id: f.id.clone(),
                 program: program.to_string(),
                 args: args.iter().map(|a| a.to_string()).collect(),
+                env: envs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
                 success,
                 stderr: stderr.clone(),
             },
@@ -244,13 +249,16 @@ pub fn clean(
                     run.fail(f, "git worktree prune: non-UTF-8 repo path".into());
                     continue;
                 };
-                if let Err(e) = run.command(f, ctx, "git", &["-C", repo, "worktree", "prune"]) {
+                if let Err(e) = run.command(f, ctx, "git", &["-C", repo, "worktree", "prune"], &[])
+                {
                     run.fail(f, e);
                 }
             }
-            Action::Command { program, args } => {
+            Action::Command { program, args, env } => {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                match run.command(f, ctx, program, &args) {
+                let envs: Vec<(&str, &str)> =
+                    env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                match run.command(f, ctx, program, &args, &envs) {
                     Ok(()) => run.report.freed_bytes += f.bytes,
                     Err(e) => run.fail(f, e),
                 }

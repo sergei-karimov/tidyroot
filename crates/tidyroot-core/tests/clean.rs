@@ -108,6 +108,7 @@ fn docker_cmd() -> Action {
     Action::Command {
         program: "docker".into(),
         args: DOCKER_BUILD.map(String::from).to_vec(),
+        env: Vec::new(),
     }
 }
 
@@ -551,6 +552,7 @@ fn process_list_failure_blocks_every_action() {
     let cmd = Action::Command {
         program: "docker".into(),
         args: vec!["builder".into(), "prune".into()],
+        env: Vec::new(),
     };
     let fs_ = [
         finding("c:tool", "c", trash_action(&[&target]), 4096),
@@ -662,6 +664,7 @@ fn command_success_frees_reported_bytes() {
     let cmd = |p: &str| Action::Command {
         program: p.into(),
         args: DOCKER_BUILD.map(String::from).to_vec(),
+        env: Vec::new(),
     };
     let fs_ = [
         finding("docker:a", "docker", cmd("docker"), 5000),
@@ -760,6 +763,7 @@ fn docker_finding(key: &str, args: &[&str], bytes: u64, detail: &[&str]) -> Find
         Action::Command {
             program: "docker".into(),
             args: args.iter().map(|a| a.to_string()).collect(),
+            env: Vec::new(),
         },
         bytes,
     );
@@ -1121,6 +1125,7 @@ fn command_not_matching_rule_is_not_run() {
     let cmd = |program: &str, args: &[&str]| Action::Command {
         program: program.into(),
         args: args.iter().map(|a| a.to_string()).collect(),
+        env: Vec::new(),
     };
     let fs_ = [
         finding(
@@ -1149,37 +1154,110 @@ fn command_not_matching_rule_is_not_run() {
 #[test]
 fn commands_of_each_strategy_are_accepted() {
     let home = tempfile::tempdir().unwrap();
-    let env = env(home.path()).with_which("brew").with_which("ollama");
+    let env = env(home.path())
+        .with_which("brew")
+        .with_which("ollama")
+        .with_which("docker");
     let cat = rules(&format!(
-        "{}{}",
+        "{}{}{}",
         rule_toml("brew", "", r#"{ type = "brew" }"#),
-        rule_toml("ollama", "", r#"{ type = "ollama" }"#)
+        rule_toml("ollama", "", r#"{ type = "ollama" }"#),
+        docker_rule()
     ));
     let cfg = Config::default_for(home.path());
     let ctx = ScanCtx {
         env: &env,
         config: &cfg,
     };
-    let check = |rule: &str, program: &str, args: &[&str]| {
+    let check_env = |rule: &str, program: &str, args: &[&str], vars: &[(&str, &str)]| {
         let a = Action::Command {
             program: program.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
+            env: vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
         };
         revalidate(&finding("x", rule, a, 1), cat.get(rule).unwrap(), &ctx)
     };
+    let check = |rule: &str, program: &str, args: &[&str]| {
+        let vars: &[(&str, &str)] = if program == "brew" { &BREW_ENV } else { &[] };
+        check_env(rule, program, args, vars)
+    };
     let mismatch = Err(SkipReason::Blocked(BlockReason::RuleMismatch));
-    assert_eq!(
-        check("brew", "brew", &["cleanup", "--prune=all", "-s"]),
-        Ok(())
-    );
+    assert_eq!(check("brew", "brew", &BREW_CLEANUP), Ok(()));
     assert_eq!(check("brew", "brew", &["uninstall", "git"]), mismatch);
+    // The environment is part of the binding: autoremove must stay off.
+    assert_eq!(check_env("brew", "brew", &BREW_CLEANUP, &[]), mismatch);
+    assert_eq!(
+        check_env(
+            "brew",
+            "brew",
+            &BREW_CLEANUP,
+            &[("HOMEBREW_NO_AUTOREMOVE", "0")]
+        ),
+        mismatch
+    );
+    assert_eq!(
+        check_env(
+            "brew",
+            "brew",
+            &BREW_CLEANUP,
+            &[BREW_ENV[0], ("HOMEBREW_PREFIX", "/tmp")]
+        ),
+        mismatch
+    );
+    assert_eq!(check("docker", "docker", &DOCKER_BUILD), Ok(()));
+    assert_eq!(
+        check_env("docker", "docker", &DOCKER_BUILD, &[("DOCKER_HOST", "x")]),
+        mismatch
+    );
     assert_eq!(check("ollama", "ollama", &["rm", "llama3:8b"]), Ok(()));
+    assert_eq!(
+        check_env("ollama", "ollama", &["rm", "llama3:8b"], &BREW_ENV),
+        mismatch
+    );
     assert_eq!(check("ollama", "ollama", &["rm", "-f"]), mismatch);
     assert_eq!(check("ollama", "ollama", &["rm", ""]), mismatch);
     assert_eq!(check("ollama", "ollama", &["rm", "a", "b"]), mismatch);
+    assert_eq!(check("ollama", "brew", &BREW_CLEANUP), mismatch);
+}
+
+const BREW_CLEANUP: [&str; 3] = ["cleanup", "--prune=all", "-s"];
+const BREW_ENV: [(&str, &str); 1] = [("HOMEBREW_NO_AUTOREMOVE", "1")];
+
+#[test]
+fn brew_cleanup_runs_with_autoremove_off() {
+    let home = tempfile::tempdir().unwrap();
+    let env = env(home.path())
+        .with_which("brew")
+        .with_command("brew", &[], out(true, "", ""));
+    let cat = rules(&rule_toml("brew", "", r#"{ type = "brew" }"#));
+    let cfg = Config::default_for(home.path());
+    let a = Action::Command {
+        program: "brew".into(),
+        args: BREW_CLEANUP.map(String::from).to_vec(),
+        env: vec![("HOMEBREW_NO_AUTOREMOVE".into(), "1".into())],
+    };
+    let r = run(
+        &[finding("brew:cache", "brew", a, 10)],
+        &cat,
+        &env,
+        &cfg,
+        false,
+    );
+    assert!(r.report.failed.is_empty(), "{:?}", r.report.failed);
+    assert!(r.report.skipped.is_empty(), "{:?}", r.report.skipped);
+    let brew: Vec<_> = env
+        .runs()
+        .into_iter()
+        .filter(|x| x.program == "brew")
+        .collect();
+    assert_eq!(brew.len(), 1, "{brew:?}");
+    assert_eq!(brew[0].args, BREW_CLEANUP);
     assert_eq!(
-        check("ollama", "brew", &["cleanup", "--prune=all", "-s"]),
-        mismatch
+        brew[0].env,
+        [("HOMEBREW_NO_AUTOREMOVE".to_string(), "1".to_string())]
     );
 }
 
@@ -1219,10 +1297,19 @@ impl Env for AppearDuringCheck {
         self.inner.which(cmd)
     }
     fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> io::Result<CmdOutput> {
+        self.run_env(program, args, cwd, &[])
+    }
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        envs: &[(&str, &str)],
+    ) -> io::Result<CmdOutput> {
         if program == LSOF {
             blob(&self.appear, 4096);
         }
-        self.inner.run(program, args, cwd)
+        self.inner.run_env(program, args, cwd, envs)
     }
     fn processes(&self) -> io::Result<Vec<ProcessInfo>> {
         self.inner.processes()

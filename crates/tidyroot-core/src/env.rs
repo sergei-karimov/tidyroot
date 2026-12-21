@@ -23,6 +23,14 @@ pub trait Env: Send + Sync {
     fn home(&self) -> &Path;
     fn which(&self, cmd: &str) -> Option<PathBuf>;
     fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> io::Result<CmdOutput>;
+    /// Like [`Env::run`], with `envs` set for the child process.
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        envs: &[(&str, &str)],
+    ) -> io::Result<CmdOutput>;
     /// Errors when the process list cannot be enumerated; callers must fail closed.
     fn processes(&self) -> io::Result<Vec<ProcessInfo>>;
     fn app_last_used(&self, app: &Path) -> Option<SystemTime>;
@@ -97,10 +105,20 @@ impl Env for SystemEnv {
     }
 
     fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> io::Result<CmdOutput> {
+        self.run_env(program, args, cwd, &[])
+    }
+
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        envs: &[(&str, &str)],
+    ) -> io::Result<CmdOutput> {
         let path: OsString = std::env::join_paths(Self::search_dirs())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let mut cmd = Command::new(program);
-        cmd.args(args).env("PATH", &path);
+        cmd.args(args).env("PATH", &path).envs(envs.iter().copied());
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }

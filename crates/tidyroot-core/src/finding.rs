@@ -11,9 +11,20 @@ use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Action {
-    Trash { paths: Vec<PathBuf> },
-    Command { program: String, args: Vec<String> },
-    Worktree { repo: PathBuf, path: PathBuf },
+    Trash {
+        paths: Vec<PathBuf>,
+    },
+    /// `env`: variables set for this command only (on top of the inherited environment).
+    Command {
+        program: String,
+        args: Vec<String>,
+        #[serde(default)]
+        env: Vec<(String, String)>,
+    },
+    Worktree {
+        repo: PathBuf,
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

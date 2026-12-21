@@ -8,13 +8,20 @@ use std::path::PathBuf;
 
 const CLEANUP_ARGS: [&str; 3] = ["cleanup", "--prune=all", "-s"];
 
-/// True iff `program args` is the cleanup command this strategy emits.
-pub fn is_own_command(program: &str, args: &[String]) -> bool {
+/// `brew cleanup` also autoremoves formulae nobody depends on; that is not a cache.
+const CLEANUP_ENV: [(&str, &str); 1] = [("HOMEBREW_NO_AUTOREMOVE", "1")];
+
+/// True iff `program args` with exactly `env` is the cleanup command this strategy emits.
+pub fn is_own_command(program: &str, args: &[String], env: &[(String, String)]) -> bool {
     program == "brew"
         && CLEANUP_ARGS
             .iter()
             .copied()
             .eq(args.iter().map(String::as_str))
+        && CLEANUP_ENV
+            .iter()
+            .copied()
+            .eq(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
@@ -53,6 +60,9 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         action: Action::Command {
             program: "brew".into(),
             args: CLEANUP_ARGS.map(String::from).to_vec(),
+            env: CLEANUP_ENV
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .to_vec(),
         },
         last_modified: std::fs::metadata(&path)
             .ok()

@@ -284,6 +284,7 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             action: Action::Command {
                 program: "docker".into(),
                 args: g.args.iter().map(|s| s.to_string()).collect(),
+                env: Vec::new(),
             },
             last_modified: None,
         }));

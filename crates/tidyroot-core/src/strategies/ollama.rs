@@ -68,6 +68,7 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             action: Action::Command {
                 program: "ollama".into(),
                 args: vec!["rm".into(), name],
+                env: Vec::new(),
             },
             last_modified: None,
         }));

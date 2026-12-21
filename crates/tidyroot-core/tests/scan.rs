@@ -201,6 +201,7 @@ fn selected_total_equal_paths_count_once_and_commands_always() {
             Action::Command {
                 program: "docker".into(),
                 args: vec![],
+                env: Vec::new(),
             },
         ),
     ];

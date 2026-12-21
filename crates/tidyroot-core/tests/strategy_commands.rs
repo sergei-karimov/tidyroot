@@ -110,7 +110,8 @@ fn docker_groups_with_risks() {
         img.action,
         Action::Command {
             program: "docker".into(),
-            args: ["image", "prune", "-a", "-f"].map(String::from).to_vec()
+            args: ["image", "prune", "-a", "-f"].map(String::from).to_vec(),
+            env: Vec::new(),
         }
     );
     let bc = by("docker:build-cache");
@@ -119,7 +120,8 @@ fn docker_groups_with_risks() {
         bc.action,
         Action::Command {
             program: "docker".into(),
-            args: ["builder", "prune", "-a", "-f"].map(String::from).to_vec()
+            args: ["builder", "prune", "-a", "-f"].map(String::from).to_vec(),
+            env: Vec::new(),
         }
     );
     let vol = by("docker:volumes");
@@ -129,7 +131,8 @@ fn docker_groups_with_risks() {
         vol.action,
         Action::Command {
             program: "docker".into(),
-            args: ["volume", "prune", "-a", "-f"].map(String::from).to_vec()
+            args: ["volume", "prune", "-a", "-f"].map(String::from).to_vec(),
+            env: Vec::new(),
         }
     );
     assert!(f.iter().all(|x| x.id != "docker:containers"));
@@ -152,7 +155,8 @@ fn docker_containers_are_red() {
         f[0].action,
         Action::Command {
             program: "docker".into(),
-            args: ["container", "prune", "-f"].map(String::from).to_vec()
+            args: ["container", "prune", "-f"].map(String::from).to_vec(),
+            env: Vec::new(),
         }
     );
 }
@@ -185,7 +189,8 @@ fn brew_cache_finding() {
         f[0].action,
         Action::Command {
             program: "brew".into(),
-            args: ["cleanup", "--prune=all", "-s"].map(String::from).to_vec()
+            args: ["cleanup", "--prune=all", "-s"].map(String::from).to_vec(),
+            env: vec![("HOMEBREW_NO_AUTOREMOVE".into(), "1".into())],
         }
     );
 }
@@ -244,7 +249,8 @@ fn ollama_models() {
         f[0].action,
         Action::Command {
             program: "ollama".into(),
-            args: vec!["rm".into(), "qwen2.5-coder:7b".into()]
+            args: vec!["rm".into(), "qwen2.5-coder:7b".into()],
+            env: Vec::new(),
         }
     );
     assert_eq!(f[1].bytes, 637_000_000);

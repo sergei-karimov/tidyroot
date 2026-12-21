@@ -248,8 +248,9 @@ fn print_item(f: &Finding, lang: Lang) {
         f.title.get(lang),
         f.id
     );
-    if let Action::Command { program, args } = &f.action {
-        println!("      $ {program} {}", args.join(" "));
+    if let Action::Command { program, args, env } = &f.action {
+        let vars: String = env.iter().map(|(k, v)| format!("{k}={v} ")).collect();
+        println!("      $ {vars}{program} {}", args.join(" "));
     }
 }
 

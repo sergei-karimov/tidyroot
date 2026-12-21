@@ -13,12 +13,13 @@ use crate::finding::{BlockReason, ScanCtx, ScanEvent};
 use crate::rules::{Kind, Rule};
 use std::path::Path;
 
-/// True iff the strategy of `rule.kind` could have emitted `program args`.
-pub fn owns_command(rule: &Rule, program: &str, args: &[String]) -> bool {
+/// True iff the strategy of `rule.kind` could have emitted `program args` with
+/// exactly the environment `env`.
+pub fn owns_command(rule: &Rule, program: &str, args: &[String], env: &[(String, String)]) -> bool {
     match rule.kind {
-        Kind::Docker => docker::is_own_command(program, args),
-        Kind::Brew => brew::is_own_command(program, args),
-        Kind::Ollama => ollama::is_own_command(program, args),
+        Kind::Docker => env.is_empty() && docker::is_own_command(program, args),
+        Kind::Brew => brew::is_own_command(program, args, env),
+        Kind::Ollama => env.is_empty() && ollama::is_own_command(program, args),
         _ => false,
     }
 }

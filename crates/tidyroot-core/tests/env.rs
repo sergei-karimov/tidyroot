@@ -171,3 +171,17 @@ fn git_passthrough_ignores_user_config() {
         .unwrap();
     assert_eq!(out.stdout.trim(), "user.name=Fake Home");
 }
+
+#[test]
+fn system_env_sets_command_variables() {
+    let env = SystemEnv::new();
+    let out = env
+        .run_env("/usr/bin/env", &[], None, &[("TIDYROOT_TEST_VAR", "42")])
+        .unwrap();
+    assert!(out.success);
+    assert!(
+        out.stdout.lines().any(|l| l == "TIDYROOT_TEST_VAR=42"),
+        "{}",
+        out.stdout
+    );
+}

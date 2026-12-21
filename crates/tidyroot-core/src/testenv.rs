@@ -111,10 +111,24 @@ impl Env for FakeEnv {
     }
 
     fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> io::Result<CmdOutput> {
+        self.run_env(program, args, cwd, &[])
+    }
+
+    /// Records `envs`; canned results ignore them, and a passthrough git gets them set.
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        envs: &[(&str, &str)],
+    ) -> io::Result<CmdOutput> {
         self.runs.lock().unwrap().push(RecordedRun {
             program: program.to_string(),
             args: args.iter().map(|a| a.to_string()).collect(),
-            env: Vec::new(),
+            env: envs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
         });
         if let Some((_, _, out)) = self.commands.iter().find(|(p, prefix, _)| {
             p == program
@@ -127,7 +141,8 @@ impl Env for FakeEnv {
             let mut cmd = Command::new("git");
             cmd.args(args)
                 .env("GIT_CONFIG_GLOBAL", self.home.join(".gitconfig"))
-                .env("GIT_CONFIG_NOSYSTEM", "1");
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .envs(envs.iter().copied());
             if let Some(cwd) = cwd {
                 cmd.current_dir(cwd);
             }

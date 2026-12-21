@@ -34,6 +34,9 @@ pub enum JournalEvent {
         finding_id: String,
         program: String,
         args: Vec<String>,
+        /// Variables set for the command; absent in older journals.
+        #[serde(default)]
+        env: Vec<(String, String)>,
         success: bool,
         stderr: String,
     },

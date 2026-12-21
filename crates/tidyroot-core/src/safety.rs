@@ -222,11 +222,15 @@ pub(crate) fn revalidate_in(
             }
             vec![path.clone()]
         }
-        Action::Command { program, args } => {
+        Action::Command {
+            program,
+            args,
+            env: vars,
+        } => {
             if env.which(program).is_none() {
                 return Err(SkipReason::Gone);
             }
-            if !strategies::owns_command(rule, program, args) {
+            if !strategies::owns_command(rule, program, args, vars) {
                 return blocked(BlockReason::RuleMismatch);
             }
             if let Some(b) = strategies::revalidate_command(rule, env, program, args, &f.detail) {
