@@ -139,3 +139,47 @@ fn leftover_globs_do_not_cross_ides() {
     let ce = apps.iter().find(|a| a.name == "PyCharm CE").unwrap();
     assert!(ce.leftovers.iter().any(|l| l.ends_with("/PyCharmCE*")));
 }
+
+#[test]
+fn edition_leftover_globs_do_not_overlap() {
+    let c = Catalog::builtin();
+    let Kind::UnusedApps { apps } = &c.get("unused-ides").unwrap().kind else {
+        panic!("unused-ides must be UnusedApps");
+    };
+    let leftover = |name: &str, suffix: &str| {
+        apps.iter()
+            .find(|a| a.name == name)
+            .unwrap()
+            .leftovers
+            .iter()
+            .any(|l| l.ends_with(suffix))
+    };
+    assert!(leftover("IntelliJ IDEA", "/IntelliJIdea20*"));
+    assert!(leftover("IntelliJ IDEA", "/com.jetbrains.intellij.plist"));
+    assert!(leftover(
+        "IntelliJ IDEA CE",
+        "/com.jetbrains.intellij.ce*.plist"
+    ));
+    assert!(leftover("PyCharm", "/com.jetbrains.pycharm.plist"));
+    assert!(leftover("PyCharm CE", "/com.jetbrains.pycharm.ce*.plist"));
+    // No glob of one edition matches a name that belongs to the other.
+    for (a, b, name) in [
+        ("IntelliJ IDEA", "IntelliJ IDEA CE", "IntelliJIdeaCE2024.1"),
+        (
+            "IntelliJ IDEA",
+            "IntelliJ IDEA CE",
+            "com.jetbrains.intellij.ce.plist",
+        ),
+        ("PyCharm", "PyCharm CE", "PyCharmCE2024.1"),
+        ("PyCharm", "PyCharm CE", "com.jetbrains.pycharm.ce.plist"),
+    ] {
+        let spec = apps.iter().find(|x| x.name == a).unwrap();
+        for l in &spec.leftovers {
+            let base = l.rsplit('/').next().unwrap();
+            assert!(
+                !glob::Pattern::new(base).unwrap().matches(name),
+                "{a} vs {b}: {l}"
+            );
+        }
+    }
+}

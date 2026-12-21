@@ -69,7 +69,7 @@ category = "tool_caches"
 risk = "green"
 title = { en = "Dart/Flutter pub cache", ru = "Кэш pub (Dart/Flutter)", et = "Dart/Flutteri pub-vahemälu" }
 description = { en = "Dart and Flutter packages downloaded from pub.dev to ~/.pub-cache/hosted.", ru = "Пакеты Dart и Flutter, скачанные с pub.dev в ~/.pub-cache/hosted.", et = "Dart/Flutteri paketid, mis on pub.dev-ist kausta ~/.pub-cache/hosted alla laaditud." }
-after_delete = { en = "Restored on the next flutter pub get or dart pub get (needs internet).", ru = "Восстановятся при следующем flutter pub get или dart pub get (нужен интернет).", et = "Taastatakse järgmisel flutter pub get'il või dart pub get'il (vaja on internetti)." }
+after_delete = { en = "Restored on the next flutter pub get or dart pub get (needs internet). Tools installed with dart pub global may need to be activated again.", ru = "Восстановятся при следующем flutter pub get или dart pub get (нужен интернет). Инструменты, установленные через dart pub global, возможно, придётся активировать заново.", et = "Taastatakse järgmisel flutter pub get'il või dart pub get'il (vaja on internetti). Käsuga dart pub global paigaldatud tööriistu võib olla vaja uuesti aktiveerida." }
 detect = { paths = ["~/.pub-cache"] }
 
 [rule.kind]
