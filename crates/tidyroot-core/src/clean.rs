@@ -7,6 +7,7 @@ use crate::i18n::Lang;
 use crate::journal::{Journal, JournalEvent, TrashedItem};
 use crate::safety::{LiveState, SkipReason, existing_paths, revalidate_in};
 use crate::size::allocated_size;
+use crate::strategies::docker;
 use crate::trash::move_to_trash;
 use std::cmp::Reverse;
 use std::io;
@@ -31,14 +32,16 @@ pub struct CleanReport {
 }
 
 /// Commands first, then worktrees, then Trash paths (so items inside a
-/// worktree come after it); largest first within each group.
-fn rank(f: &Finding) -> (u8, Reverse<u64>) {
-    let group = match f.action {
-        Action::Command { .. } => 0,
-        Action::Worktree { .. } => 1,
-        Action::Trash { .. } => 2,
-    };
-    (group, Reverse(f.bytes))
+/// worktree come after it); largest first within each group, except that
+/// docker prunes keep their fixed order (volumes first, containers last).
+fn rank(f: &Finding) -> (u8, usize, Reverse<u64>) {
+    match &f.action {
+        Action::Command { program, args } => {
+            (0, docker::clean_order(program, args), Reverse(f.bytes))
+        }
+        Action::Worktree { .. } => (1, 0, Reverse(f.bytes)),
+        Action::Trash { .. } => (2, 0, Reverse(f.bytes)),
+    }
 }
 
 struct Run<'a> {

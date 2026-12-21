@@ -229,6 +229,9 @@ pub(crate) fn revalidate_in(
             if !strategies::owns_command(rule, program, args) {
                 return blocked(BlockReason::RuleMismatch);
             }
+            if let Some(b) = strategies::revalidate_command(rule, env, program, args, &f.detail) {
+                return blocked(b);
+            }
             return match running_app_block(rule, procs, home) {
                 Some(b) => blocked(b),
                 None => Ok(Vec::new()),

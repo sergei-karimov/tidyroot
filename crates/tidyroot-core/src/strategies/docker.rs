@@ -1,6 +1,7 @@
 //! Docker strategy: reclaimable space per `docker system df` group, cleaned by Docker's own prune commands.
 
-use crate::finding::{Action, Finding, ScanCtx, ScanEvent};
+use crate::env::Env;
+use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
 use crate::i18n::Localized;
 use crate::rules::{Risk, Rule};
 use crate::size::allocated_size;
@@ -40,12 +41,15 @@ struct Group {
     args: &'static [&'static str],
 }
 
+/// Listed in clean order: volumes first, containers last, so pruning one group
+/// never turns data the user was shown as in use into prunable data of a later one
+/// (removing a stopped container would leave its volumes dangling).
 const GROUPS: [Group; 4] = [
     Group {
-        ty: "Build Cache",
-        key: "build-cache",
-        risk: Risk::Green,
-        args: &["builder", "prune", "-a", "-f"],
+        ty: "Local Volumes",
+        key: "volumes",
+        risk: Risk::Red,
+        args: &VOLUME_PRUNE,
     },
     Group {
         ty: "Images",
@@ -54,18 +58,20 @@ const GROUPS: [Group; 4] = [
         args: &["image", "prune", "-a", "-f"],
     },
     Group {
+        ty: "Build Cache",
+        key: "build-cache",
+        risk: Risk::Green,
+        args: &["builder", "prune", "-a", "-f"],
+    },
+    Group {
         ty: "Containers",
         key: "containers",
         risk: Risk::Red,
         args: &["container", "prune", "-f"],
     },
-    Group {
-        ty: "Local Volumes",
-        key: "volumes",
-        risk: Risk::Red,
-        args: &["volume", "prune", "-a", "-f"],
-    },
 ];
+
+const VOLUME_PRUNE: [&str; 4] = ["volume", "prune", "-a", "-f"];
 
 fn texts(key: &str) -> (Localized, Localized, Localized) {
     match key {
@@ -148,6 +154,57 @@ pub fn is_own_command(program: &str, args: &[String]) -> bool {
             .any(|g| g.args.iter().copied().eq(args.iter().map(String::as_str)))
 }
 
+/// Position of `program args` in the docker clean order (see [`GROUPS`]); 0 for
+/// any other command.
+pub fn clean_order(program: &str, args: &[String]) -> usize {
+    if program != "docker" {
+        return 0;
+    }
+    GROUPS
+        .iter()
+        .position(|g| g.args.iter().copied().eq(args.iter().map(String::as_str)))
+        .unwrap_or(0)
+}
+
+/// Names of the volumes `docker volume prune -a` would remove now; `None` if unreadable.
+fn dangling_volumes(env: &dyn Env) -> Option<Vec<String>> {
+    env.run(
+        "docker",
+        &["volume", "ls", "-q", "-f", "dangling=true"],
+        None,
+    )
+    .ok()
+    .filter(|o| o.success)
+    .map(|o| {
+        o.stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect()
+    })
+}
+
+/// Re-check of a docker command right before it runs: the volume prune is
+/// refused if any volume it would remove now was not shown at scan (`shown`),
+/// or if the volume list cannot be read.
+pub fn revalidate_command(env: &dyn Env, args: &[String], shown: &[String]) -> Option<BlockReason> {
+    if !VOLUME_PRUNE
+        .iter()
+        .copied()
+        .eq(args.iter().map(String::as_str))
+    {
+        return None;
+    }
+    match dangling_volumes(env) {
+        None => Some(BlockReason::NoAccess),
+        Some(live) if live.iter().any(|v| !shown.contains(v)) => {
+            Some(BlockReason::ChangedSinceScan)
+        }
+        Some(_) => None,
+    }
+}
+
 /// True when Docker.raw is larger than the data it holds by more than the slack.
 fn raw_bloated(allocated: u64, sizes_sum: u64) -> bool {
     allocated > sizes_sum.saturating_add(RAW_SLACK)
@@ -207,22 +264,7 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
     }
     for (g, bytes) in reclaimable {
         let detail = if g.key == "volumes" {
-            env.run(
-                "docker",
-                &["volume", "ls", "-q", "-f", "dangling=true"],
-                None,
-            )
-            .ok()
-            .filter(|o| o.success)
-            .map(|o| {
-                o.stdout
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default()
+            dangling_volumes(env).unwrap_or_default()
         } else {
             Vec::new()
         };

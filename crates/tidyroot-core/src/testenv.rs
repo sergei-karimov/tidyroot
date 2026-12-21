@@ -7,8 +7,17 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+/// One `run`/`run_env` call seen by a [`FakeEnv`], in call order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedRun {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
 pub struct FakeEnv {
     home: PathBuf,
+    runs: Mutex<Vec<RecordedRun>>,
     commands: Vec<(String, Vec<String>, CmdOutput)>,
     whiches: Vec<String>,
     processes: Mutex<Vec<ProcessInfo>>,
@@ -22,6 +31,7 @@ impl FakeEnv {
     pub fn new(home: &Path) -> FakeEnv {
         FakeEnv {
             home: home.to_path_buf(),
+            runs: Mutex::new(Vec::new()),
             commands: Vec::new(),
             whiches: Vec::new(),
             processes: Mutex::new(Vec::new()),
@@ -74,6 +84,11 @@ impl FakeEnv {
         self
     }
 
+    /// Every command run so far, in call order.
+    pub fn runs(&self) -> Vec<RecordedRun> {
+        self.runs.lock().unwrap().clone()
+    }
+
     /// Adds a running process after construction.
     pub fn add_process(&self, exe: impl Into<PathBuf>) {
         let mut procs = self.processes.lock().unwrap();
@@ -96,6 +111,11 @@ impl Env for FakeEnv {
     }
 
     fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> io::Result<CmdOutput> {
+        self.runs.lock().unwrap().push(RecordedRun {
+            program: program.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: Vec::new(),
+        });
         if let Some((_, _, out)) = self.commands.iter().find(|(p, prefix, _)| {
             p == program
                 && args.len() >= prefix.len()

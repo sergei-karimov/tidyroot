@@ -37,6 +37,8 @@ pub enum BlockReason {
     ProcessCheckUnavailable,
     /// The action is not one its rule's strategy could have produced.
     RuleMismatch,
+    /// The live state now holds more than the scan showed, so acting would remove unseen data.
+    ChangedSinceScan,
 }
 
 impl BlockReason {
@@ -78,6 +80,13 @@ impl BlockReason {
             }
             (RuleMismatch, Lang::Et) => {
                 "See üksus ei vasta oma reeglile — seda ei puhastatud".into()
+            }
+            (ChangedSinceScan, Lang::En) => "Changed since the scan — skipped; scan again".into(),
+            (ChangedSinceScan, Lang::Ru) => {
+                "Изменилось после сканирования — пропущено; просканируйте заново".into()
+            }
+            (ChangedSinceScan, Lang::Et) => {
+                "Muutunud pärast skannimist — vahele jäetud; skannige uuesti".into()
             }
             (ProcessCheckUnavailable, Lang::Et) => {
                 "Käimasolevaid protsesse ei saa kontrollida; turvalisuse huvides vahele jäetud"

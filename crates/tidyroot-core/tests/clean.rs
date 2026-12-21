@@ -753,6 +753,98 @@ fn order_commands_then_worktrees_then_trash_largest_first() {
     assert!(!small.exists() && !big.exists());
 }
 
+fn docker_finding(key: &str, args: &[&str], bytes: u64, detail: &[&str]) -> Finding {
+    let mut f = finding(
+        &format!("docker:{key}"),
+        "docker",
+        Action::Command {
+            program: "docker".into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        },
+        bytes,
+    );
+    f.detail = detail.iter().map(|d| d.to_string()).collect();
+    f
+}
+
+const VOLUME_PRUNE: [&str; 4] = ["volume", "prune", "-a", "-f"];
+const CONTAINER_PRUNE: [&str; 3] = ["container", "prune", "-f"];
+
+/// The docker prune commands `env` ran, as `args[0]` (`volume`, `container`, ...).
+fn prunes_run(env: &FakeEnv) -> Vec<String> {
+    env.runs()
+        .into_iter()
+        .filter(|r| r.program == "docker" && r.args.get(1).is_some_and(|a| a == "prune"))
+        .map(|r| r.args[0].clone())
+        .collect()
+}
+
+#[test]
+fn docker_volumes_pruned_before_containers() {
+    let home = tempfile::tempdir().unwrap();
+    let env = env(home.path())
+        .with_which("docker")
+        .with_command("docker", &["volume", "ls"], out(true, "vol_a\n", ""))
+        .with_command("docker", &[], out(true, "", ""));
+    let cat = rules(&docker_rule());
+    let cfg = Config::default_for(home.path());
+    // Containers are the largest: bytes order alone would prune them first.
+    let fs_ = [
+        docker_finding("containers", &CONTAINER_PRUNE, 9000, &[]),
+        docker_finding("build-cache", &DOCKER_BUILD, 500, &[]),
+        docker_finding("images", &["image", "prune", "-a", "-f"], 1000, &[]),
+        docker_finding("volumes", &VOLUME_PRUNE, 10, &["vol_a"]),
+    ];
+    let r = run(&fs_, &cat, &env, &cfg, false);
+    assert!(r.report.failed.is_empty(), "{:?}", r.report.failed);
+    assert!(r.report.skipped.is_empty(), "{:?}", r.report.skipped);
+    assert_eq!(
+        prunes_run(&env),
+        ["volume", "image", "builder", "container"]
+    );
+}
+
+#[test]
+fn docker_volume_list_grown_since_scan_is_skipped() {
+    let home = tempfile::tempdir().unwrap();
+    let env = env(home.path())
+        .with_which("docker")
+        .with_command(
+            "docker",
+            &["volume", "ls"],
+            out(true, "vol_a\npgdata\n", ""),
+        )
+        .with_command("docker", &[], out(true, "", ""));
+    let cat = rules(&docker_rule());
+    let cfg = Config::default_for(home.path());
+    let fs_ = [docker_finding("volumes", &VOLUME_PRUNE, 10, &["vol_a"])];
+    let r = run(&fs_, &cat, &env, &cfg, false);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::ChangedSinceScan)]
+    );
+    assert!(prunes_run(&env).is_empty(), "{:?}", env.runs());
+    assert_eq!(r.report.freed_bytes, 0);
+}
+
+#[test]
+fn docker_volume_list_unreadable_is_skipped() {
+    let home = tempfile::tempdir().unwrap();
+    let env = env(home.path())
+        .with_which("docker")
+        .with_command("docker", &["volume", "ls"], out(false, "", "daemon down"))
+        .with_command("docker", &[], out(true, "", ""));
+    let cat = rules(&docker_rule());
+    let cfg = Config::default_for(home.path());
+    let fs_ = [docker_finding("volumes", &VOLUME_PRUNE, 10, &["vol_a"])];
+    let r = run(&fs_, &cat, &env, &cfg, false);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::NoAccess)]
+    );
+    assert!(prunes_run(&env).is_empty(), "{:?}", env.runs());
+}
+
 #[test]
 fn permanent_option_deletes() {
     let home = tempfile::tempdir().unwrap();

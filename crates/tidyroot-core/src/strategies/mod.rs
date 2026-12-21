@@ -8,7 +8,8 @@ pub mod versioned;
 pub mod vscode;
 pub mod worktrees;
 
-use crate::finding::{ScanCtx, ScanEvent};
+use crate::env::Env;
+use crate::finding::{BlockReason, ScanCtx, ScanEvent};
 use crate::rules::{Kind, Rule};
 use std::path::Path;
 
@@ -19,6 +20,21 @@ pub fn owns_command(rule: &Rule, program: &str, args: &[String]) -> bool {
         Kind::Brew => brew::is_own_command(program, args),
         Kind::Ollama => ollama::is_own_command(program, args),
         _ => false,
+    }
+}
+
+/// Live re-check of a command the rule owns, against what the scan showed
+/// (`detail`); `Some` refuses to run it.
+pub fn revalidate_command(
+    rule: &Rule,
+    env: &dyn Env,
+    program: &str,
+    args: &[String],
+    detail: &[String],
+) -> Option<BlockReason> {
+    match rule.kind {
+        Kind::Docker if program == "docker" => docker::revalidate_command(env, args, detail),
+        _ => None,
     }
 }
 
