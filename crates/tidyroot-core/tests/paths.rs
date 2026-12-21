@@ -197,3 +197,23 @@ fn intermediate_symlink_trailing_slash_and_case() {
         assert!(is_protected(&upper.join("id_ed25519"), &home));
     }
 }
+
+#[test]
+fn dangling_protected_entry_is_scoped() {
+    let (_t, home) = setup();
+    std::os::unix::fs::symlink(home.join("nowhere"), home.join(".gnupg")).unwrap();
+    assert!(!is_protected(&home.join("proj/target"), &home));
+    assert!(is_protected(&home.join("nowhere"), &home));
+    assert!(is_protected(&home.join(".gnupg"), &home));
+}
+
+#[test]
+fn dangling_adbkey_is_scoped() {
+    let (_t, home) = setup();
+    fs::create_dir_all(home.join(".android/avd")).unwrap();
+    std::os::unix::fs::symlink(home.join("gone"), home.join(".android/adbkey")).unwrap();
+    assert!(!is_protected(&home.join("proj/target"), &home));
+    assert!(!is_protected(&home.join(".android/avd"), &home));
+    assert!(is_protected(&home.join(".android"), &home));
+    assert!(is_protected(&home.join("gone"), &home));
+}

@@ -58,15 +58,30 @@ fn violates(path: &Path, home: &Path) -> bool {
     })
 }
 
-/// Protected entries that exist on disk, resolved through symlinks, compared
-/// with the canonical candidate (equal, inside, or ancestor).
+/// Protected entries that exist on disk (even as dangling symlinks), resolved
+/// through symlinks, compared with the canonical candidate (equal, inside, or
+/// ancestor). An entry that cannot be resolved only protects paths related to it.
 fn hits_resolved_entry(canon: &Path, home: &Path) -> bool {
+    let related = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
     PROTECTED.iter().any(|entry| {
-        expand(&format!("~/{entry}"), home)
-            .iter()
-            .any(|e| match e.canonicalize() {
-                Ok(target) => canon.starts_with(&target) || target.starts_with(canon),
-                Err(_) => true,
-            })
+        expand(&format!("~/{entry}"), home).iter().any(|e| {
+            if let Ok(target) = e.canonicalize() {
+                return related(canon, &target);
+            }
+            // Dangling or otherwise unresolvable: resolve the link target leniently.
+            let target = std::fs::read_link(e)
+                .ok()
+                .and_then(|l| canonicalize_lenient(&e.parent().unwrap_or(e).join(l)));
+            if let Some(t) = target {
+                return related(canon, &t);
+            }
+            // Cannot resolve at all: protect only what relates to the entry itself.
+            let by_parent = e
+                .parent()
+                .and_then(canonicalize_lenient)
+                .zip(e.file_name())
+                .map(|(p, n)| p.join(n));
+            related(canon, e) || by_parent.is_some_and(|p| related(canon, &p))
+        })
     })
 }
