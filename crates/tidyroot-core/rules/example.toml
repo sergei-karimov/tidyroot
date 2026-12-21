@@ -1,0 +1,11 @@
+[[rule]]
+id = "example"
+category = "tool_caches"
+risk = "green"
+title = { en = "Example", ru = "Пример", et = "Näide" }
+description = { en = "Placeholder rule.", ru = "Временное правило.", et = "Ajutine reegel." }
+after_delete = { en = "Nothing.", ru = "Ничего.", et = "Mitte midagi." }
+detect = { paths = ["~/.example"] }
+[rule.kind]
+type = "paths"
+paths = ["~/.example/cache"]
