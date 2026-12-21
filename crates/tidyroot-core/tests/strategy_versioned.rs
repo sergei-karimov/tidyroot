@@ -1,0 +1,241 @@
+use std::fs;
+use std::path::Path;
+use tidyroot_core::rules::{Rule, parse_rules};
+use tidyroot_core::strategies::versioned::{self, compare_versions};
+use tidyroot_core::testenv::FakeEnv;
+use tidyroot_core::{Config, Finding, ScanCtx, ScanEvent};
+
+fn rule(parents: &str, keep: &str, group_by: Option<&str>) -> Rule {
+    let gb = group_by
+        .map(|g| format!(", group_by = '{g}'"))
+        .unwrap_or_default();
+    let src = format!(
+        r#"[[rule]]
+id = "v"
+category = "tool_caches"
+risk = "green"
+title = {{ en = "t" }}
+description = {{ en = "d" }}
+after_delete = {{ en = "a" }}
+kind = {{ type = "versioned", parents = ["{parents}"], keep = "{keep}"{gb} }}
+"#
+    );
+    parse_rules(&src).unwrap().remove(0)
+}
+
+fn scan(rule: &Rule, env: &FakeEnv) -> Vec<Finding> {
+    let config = Config::default_for(tidyroot_core::Env::home(env));
+    let ctx = ScanCtx {
+        env,
+        config: &config,
+    };
+    let mut out = Vec::new();
+    versioned::scan(rule, &ctx, &mut |e| {
+        if let ScanEvent::Finding(f) = e {
+            out.push(f)
+        }
+    });
+    out
+}
+
+fn mkver(dir: &Path, name: &str) {
+    let d = dir.join(name);
+    fs::create_dir_all(d.join("bin")).unwrap();
+    fs::write(d.join("bin/tool"), vec![1u8; 64 * 1024]).unwrap();
+}
+
+fn ids(f: &[Finding]) -> Vec<String> {
+    let mut v: Vec<String> = f.iter().map(|f| f.id.clone()).collect();
+    v.sort();
+    v
+}
+
+const A: &str = "0.171.0-aarch64-apple-darwin";
+const B: &str = "0.174.0-aarch64-apple-darwin";
+
+fn codex(home: &Path) -> std::path::PathBuf {
+    let rel = home.join(".codex/packages/standalone/releases");
+    mkver(&rel, A);
+    mkver(&rel, B);
+    rel
+}
+
+#[test]
+fn keeps_current_symlink_target() {
+    let home = tempfile::tempdir().unwrap();
+    let rel = codex(home.path());
+    std::os::unix::fs::symlink(rel.join(B), rel.parent().unwrap().join("current")).unwrap();
+    let env = FakeEnv::new(home.path());
+    let r = rule(
+        "~/.codex/packages/standalone/releases",
+        "current_symlink",
+        None,
+    );
+    let f = scan(&r, &env);
+    assert_eq!(
+        ids(&f),
+        vec![format!("v:.codex/packages/standalone/releases/{A}")]
+    );
+    assert_eq!(f[0].detail, vec![format!("kept: {B}")]);
+    assert!(f[0].bytes > 0);
+}
+
+#[test]
+fn current_may_point_to_older() {
+    let home = tempfile::tempdir().unwrap();
+    let rel = codex(home.path());
+    std::os::unix::fs::symlink(rel.join(A), rel.parent().unwrap().join("current")).unwrap();
+    let env = FakeEnv::new(home.path());
+    let r = rule(
+        "~/.codex/packages/standalone/releases",
+        "current_symlink",
+        None,
+    );
+    assert_eq!(
+        ids(&scan(&r, &env)),
+        vec![format!("v:.codex/packages/standalone/releases/{B}")]
+    );
+}
+
+#[test]
+fn no_current_link_keeps_newest() {
+    let home = tempfile::tempdir().unwrap();
+    codex(home.path());
+    let env = FakeEnv::new(home.path());
+    let r = rule(
+        "~/.codex/packages/standalone/releases",
+        "current_symlink",
+        None,
+    );
+    assert_eq!(
+        ids(&scan(&r, &env)),
+        vec![format!("v:.codex/packages/standalone/releases/{A}")]
+    );
+}
+
+#[test]
+fn dangling_current_keeps_newest() {
+    let home = tempfile::tempdir().unwrap();
+    let rel = codex(home.path());
+    std::os::unix::fs::symlink(rel.join("gone"), rel.parent().unwrap().join("current")).unwrap();
+    let env = FakeEnv::new(home.path());
+    let r = rule(
+        "~/.codex/packages/standalone/releases",
+        "current_symlink",
+        None,
+    );
+    assert_eq!(scan(&r, &env).len(), 1);
+    assert!(scan(&r, &env)[0].id.ends_with(A));
+}
+
+#[test]
+fn newest_numeric_not_lexical() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path().join(".local/share/claude/versions");
+    mkver(&d, "2.1.9");
+    mkver(&d, "2.1.353");
+    let env = FakeEnv::new(home.path());
+    let r = rule("~/.local/share/claude/versions", "newest", None);
+    assert_eq!(
+        ids(&scan(&r, &env)),
+        vec!["v:.local/share/claude/versions/2.1.9".to_string()]
+    );
+}
+
+#[test]
+fn groups_jetbrains_by_ide() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path().join("Library/JetBrains");
+    for n in [
+        "RustRover2026.2",
+        "RustRover2026.3",
+        "PyCharm2026.3",
+        "Daemon",
+    ] {
+        mkver(&d, n);
+    }
+    let env = FakeEnv::new(home.path());
+    let r = rule(
+        "~/Library/JetBrains",
+        "newest",
+        Some(r"^(?P<name>[A-Za-z]+)(?P<version>\d{4}\.\d+)$"),
+    );
+    assert_eq!(
+        ids(&scan(&r, &env)),
+        vec!["v:Library/JetBrains/RustRover2026.2".to_string()]
+    );
+}
+
+#[test]
+fn invalid_group_by_yields_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path().join("v");
+    mkver(&d, "1.0");
+    mkver(&d, "2.0");
+    let env = FakeEnv::new(home.path());
+    let r = rule("~/v", "newest", Some("(unclosed"));
+    assert!(scan(&r, &env).is_empty());
+}
+
+#[test]
+fn running_process_keeps_version() {
+    let home = tempfile::tempdir().unwrap();
+    let rel = codex(home.path());
+    std::os::unix::fs::symlink(rel.join(B), rel.parent().unwrap().join("current")).unwrap();
+    let env = FakeEnv::new(home.path()).with_process(rel.join(A).join("bin/tool"));
+    let r = rule(
+        "~/.codex/packages/standalone/releases",
+        "current_symlink",
+        None,
+    );
+    assert!(scan(&r, &env).is_empty());
+}
+
+#[test]
+fn symlinked_and_file_children_are_ignored() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path().join("v");
+    mkver(&d, "1.0");
+    mkver(&d, "2.0");
+    fs::write(d.join("3.0"), "x").unwrap();
+    std::os::unix::fs::symlink(d.join("2.0"), d.join("4.0")).unwrap();
+    let env = FakeEnv::new(home.path());
+    let r = rule("~/v", "newest", None);
+    assert_eq!(ids(&scan(&r, &env)), vec!["v:v/1.0".to_string()]);
+}
+
+#[test]
+fn single_version_yields_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    mkver(&home.path().join("v"), "1.0");
+    let env = FakeEnv::new(home.path());
+    assert!(scan(&rule("~/v", "newest", None), &env).is_empty());
+}
+
+#[test]
+fn process_error_does_not_suppress_findings() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path().join("v");
+    mkver(&d, "1.0");
+    mkver(&d, "2.0");
+    let env = FakeEnv::new(home.path()).with_process_error();
+    assert_eq!(scan(&rule("~/v", "newest", None), &env).len(), 1);
+}
+
+#[test]
+fn compare_versions_cases() {
+    use std::cmp::Ordering::*;
+    assert_eq!(compare_versions("2.1.353", "2.1.352"), Greater);
+    assert_eq!(compare_versions("2.1.9", "2.1.353"), Less);
+    assert_eq!(compare_versions("2026.3", "2026.2"), Greater);
+    assert_eq!(
+        compare_versions(
+            "0.178.0-aarch64-apple-darwin",
+            "0.177.4-aarch64-apple-darwin"
+        ),
+        Greater
+    );
+    assert_eq!(compare_versions("1.0", "1.0.0"), Equal);
+    assert_eq!(compare_versions("1.0.1", "1.0"), Greater);
+    assert_eq!(compare_versions("abc", "def"), Equal);
+}

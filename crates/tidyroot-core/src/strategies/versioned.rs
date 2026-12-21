@@ -1,0 +1,202 @@
+//! Versioned strategy: keep the current/newest version of each group, trash the rest.
+
+use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
+use crate::paths::expand;
+use crate::protected::is_protected;
+use crate::rules::{Keep, Kind, Rule};
+use crate::size::allocated_size;
+use regex::Regex;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Compares leading numeric version prefixes segment by segment (missing = 0).
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let (a, b) = (segments(a), segments(b));
+    (0..a.len().max(b.len()))
+        .map(|i| {
+            let x = a.get(i).copied().unwrap_or(0);
+            let y = b.get(i).copied().unwrap_or(0);
+            x.cmp(&y)
+        })
+        .find(|o| o.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
+fn segments(v: &str) -> Vec<u64> {
+    let end = v
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(v.len());
+    if end == 0 {
+        return Vec::new();
+    }
+    v[..end]
+        .split('.')
+        .map(|s| s.parse().unwrap_or(0))
+        .collect()
+}
+
+struct Child {
+    path: PathBuf,
+    canonical: PathBuf,
+    name: String,
+    version: String,
+    mtime: SystemTime,
+}
+
+fn newest(children: &[Child]) -> usize {
+    (0..children.len())
+        .max_by(|&i, &j| {
+            compare_versions(&children[i].version, &children[j].version)
+                .then(children[i].mtime.cmp(&children[j].mtime))
+        })
+        .unwrap_or(0)
+}
+
+pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
+    let Kind::Versioned {
+        parents,
+        keep,
+        group_by,
+    } = &rule.kind
+    else {
+        return;
+    };
+    let regex = match group_by.as_deref().map(Regex::new) {
+        Some(Ok(r)) => Some(r),
+        Some(Err(_)) => return,
+        None => None,
+    };
+    let home = ctx.env.home();
+    // On Err, proceed without the in-use exclusion: the scan layer blocks every
+    // finding with ProcessCheckUnavailable in that case.
+    let exes: Vec<PathBuf> = ctx
+        .env
+        .processes()
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|p| {
+            let canon = std::fs::canonicalize(&p.exe).ok();
+            std::iter::once(p.exe).chain(canon)
+        })
+        .collect();
+
+    let mut seen = std::collections::HashSet::new();
+    for pattern in parents {
+        for parent in expand(pattern, home) {
+            if !seen.insert(parent.clone()) {
+                continue;
+            }
+            scan_parent(rule, &parent, *keep, regex.as_ref(), &exes, ctx, out);
+        }
+    }
+}
+
+fn scan_parent(
+    rule: &Rule,
+    parent: &Path,
+    keep: Keep,
+    regex: Option<&Regex>,
+    exes: &[PathBuf],
+    ctx: &ScanCtx,
+    out: &mut dyn FnMut(ScanEvent),
+) {
+    let home = ctx.env.home();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut groups: BTreeMap<String, Vec<Child>> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let (group, version) = match regex {
+            Some(re) => {
+                let Some(caps) = re.captures(&name) else {
+                    continue;
+                };
+                let group = caps.name("name").map_or("", |m| m.as_str()).to_string();
+                let version = caps
+                    .name("version")
+                    .map_or(name.as_str(), |m| m.as_str())
+                    .to_string();
+                (group, version)
+            }
+            None => (String::new(), name.clone()),
+        };
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        groups.entry(group).or_default().push(Child {
+            path,
+            canonical,
+            name,
+            version,
+            mtime: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        });
+    }
+
+    let current = match keep {
+        Keep::CurrentSymlink => parent
+            .parent()
+            .map(|p| p.join("current"))
+            .and_then(|link| std::fs::canonicalize(link).ok()),
+        Keep::Newest => None,
+    };
+
+    for children in groups.values() {
+        if children.len() < 2 {
+            continue;
+        }
+        let kept = current
+            .as_ref()
+            .and_then(|cur| children.iter().position(|c| &c.canonical == cur))
+            .unwrap_or_else(|| newest(children));
+        let kept_name = &children[kept].name;
+        for (i, child) in children.iter().enumerate() {
+            if i == kept
+                || is_protected(&child.path, home)
+                || exes
+                    .iter()
+                    .any(|e| e.starts_with(&child.canonical) || e.starts_with(&child.path))
+            {
+                continue;
+            }
+            let denied = std::fs::read_dir(&child.path)
+                .err()
+                .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+            let (bytes, size_partial, blocked) = if denied {
+                (0, false, Some(BlockReason::NoAccess))
+            } else {
+                let s = allocated_size(&child.path);
+                if s.bytes == 0 {
+                    continue;
+                }
+                (s.bytes, s.partial, None)
+            };
+            let key = child.path.strip_prefix(home).unwrap_or(&child.path);
+            out(ScanEvent::Finding(Finding {
+                id: format!("{}:{}", rule.id, key.display()),
+                rule_id: rule.id.clone(),
+                category: rule.category,
+                risk: rule.risk,
+                title: rule.title.clone(),
+                description: rule.description.clone(),
+                after_delete: rule.after_delete.clone(),
+                detail: vec![format!("kept: {kept_name}")],
+                bytes,
+                size_partial,
+                blocked,
+                action: Action::Trash {
+                    paths: vec![child.path.clone()],
+                },
+                last_modified: Some(child.mtime),
+            }));
+        }
+    }
+}
