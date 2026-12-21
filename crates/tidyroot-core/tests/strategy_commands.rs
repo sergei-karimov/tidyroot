@@ -1,0 +1,264 @@
+use std::fs;
+use tidyroot_core::env::CmdOutput;
+use tidyroot_core::i18n::Lang;
+use tidyroot_core::rules::{Risk, Rule, parse_rules};
+use tidyroot_core::strategies::docker::parse_docker_size;
+use tidyroot_core::strategies::{brew, docker, ollama};
+use tidyroot_core::testenv::FakeEnv;
+use tidyroot_core::{Action, Config, Finding, ScanCtx, ScanEvent};
+
+fn rule(id: &str, kind: &str) -> Rule {
+    let src = format!(
+        r#"[[rule]]
+id = "{id}"
+category = "docker_vm"
+risk = "yellow"
+title = {{ en = "t" }}
+description = {{ en = "d" }}
+after_delete = {{ en = "a" }}
+kind = {{ type = "{kind}" }}
+"#
+    );
+    parse_rules(&src).unwrap().remove(0)
+}
+
+fn ok(s: &str) -> CmdOutput {
+    CmdOutput {
+        success: true,
+        stdout: s.into(),
+        stderr: String::new(),
+    }
+}
+
+fn fail() -> CmdOutput {
+    CmdOutput {
+        success: false,
+        stdout: String::new(),
+        stderr: "boom".into(),
+    }
+}
+
+fn run(
+    scan: fn(&Rule, &ScanCtx, &mut dyn FnMut(ScanEvent)),
+    r: &Rule,
+    env: &FakeEnv,
+) -> (Vec<Finding>, Vec<String>) {
+    let config = Config::default_for(tidyroot_core::Env::home(env));
+    let ctx = ScanCtx {
+        env,
+        config: &config,
+    };
+    let (mut f, mut n) = (Vec::new(), Vec::new());
+    scan(r, &ctx, &mut |e| match e {
+        ScanEvent::Finding(x) => f.push(x),
+        ScanEvent::Notice { message, .. } => n.push(message.get(Lang::En).to_string()),
+    });
+    (f, n)
+}
+
+#[test]
+fn parses_docker_sizes() {
+    assert_eq!(parse_docker_size("1.098GB"), Some(1_098_000_000));
+    assert_eq!(parse_docker_size("32.77kB"), Some(32_770));
+    assert_eq!(parse_docker_size("0B"), Some(0));
+    assert_eq!(parse_docker_size("5KB"), Some(5_000));
+    assert_eq!(parse_docker_size("2MB"), Some(2_000_000));
+    assert_eq!(parse_docker_size("1TB"), Some(1_000_000_000_000));
+    assert_eq!(parse_docker_size("abc"), None);
+    assert_eq!(parse_docker_size("12"), None);
+    assert_eq!(parse_docker_size(""), None);
+}
+
+#[test]
+fn docker_not_running_gives_notice() {
+    let home = tempfile::tempdir().unwrap();
+    let env =
+        FakeEnv::new(home.path())
+            .with_which("docker")
+            .with_command("docker", &["info"], fail());
+    let (f, n) = run(docker::scan, &rule("docker", "docker"), &env);
+    assert!(f.is_empty());
+    assert_eq!(n, vec!["Docker is not running".to_string()]);
+}
+
+const DF: &str = r#"{"Type":"Images","Size":"3GB","Reclaimable":"1GB (90%)"}
+{"Type":"Containers","Size":"10MB","Reclaimable":"0B (0%)"}
+{"Type":"Local Volumes","Size":"1GB","Reclaimable":"500MB (50%)"}
+not json at all
+{"Type":"Build Cache","Size":"2GB","Reclaimable":"2GB"}
+"#;
+
+fn docker_env(home: &std::path::Path, df: &str) -> FakeEnv {
+    FakeEnv::new(home)
+        .with_which("docker")
+        .with_command("docker", &["info"], ok(""))
+        .with_command("docker", &["system", "df"], ok(df))
+        .with_command("docker", &["volume", "ls"], ok("vol_a\nvol_b\n"))
+}
+
+#[test]
+fn docker_groups_with_risks() {
+    let home = tempfile::tempdir().unwrap();
+    let env = docker_env(home.path(), DF);
+    let (f, n) = run(docker::scan, &rule("docker", "docker"), &env);
+    assert!(n.is_empty());
+    let by = |id: &str| f.iter().find(|x| x.id == id).unwrap();
+    assert_eq!(f.len(), 3);
+    let img = by("docker:images");
+    assert_eq!((img.risk, img.bytes), (Risk::Yellow, 1_000_000_000));
+    assert_eq!(
+        img.action,
+        Action::Command {
+            program: "docker".into(),
+            args: ["image", "prune", "-a", "-f"].map(String::from).to_vec()
+        }
+    );
+    let bc = by("docker:build-cache");
+    assert_eq!((bc.risk, bc.bytes), (Risk::Green, 2_000_000_000));
+    assert_eq!(
+        bc.action,
+        Action::Command {
+            program: "docker".into(),
+            args: ["builder", "prune", "-a", "-f"].map(String::from).to_vec()
+        }
+    );
+    let vol = by("docker:volumes");
+    assert_eq!((vol.risk, vol.bytes), (Risk::Red, 500_000_000));
+    assert_eq!(vol.detail, vec!["vol_a", "vol_b"]);
+    assert_eq!(
+        vol.action,
+        Action::Command {
+            program: "docker".into(),
+            args: ["volume", "prune", "-a", "-f"].map(String::from).to_vec()
+        }
+    );
+    assert!(f.iter().all(|x| x.id != "docker:containers"));
+    for x in &f {
+        assert!(x.title.ru.is_some() && x.title.et.is_some());
+        assert!(x.description.ru.is_some() && x.description.et.is_some());
+        assert!(x.after_delete.ru.is_some() && x.after_delete.et.is_some());
+    }
+}
+
+#[test]
+fn docker_containers_are_red() {
+    let home = tempfile::tempdir().unwrap();
+    let df = r#"{"Type":"Containers","Size":"10MB","Reclaimable":"10MB (100%)"}"#;
+    let env = docker_env(home.path(), df);
+    let (f, _) = run(docker::scan, &rule("docker", "docker"), &env);
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].risk, Risk::Red);
+    assert_eq!(
+        f[0].action,
+        Action::Command {
+            program: "docker".into(),
+            args: ["container", "prune", "-f"].map(String::from).to_vec()
+        }
+    );
+}
+
+#[test]
+fn docker_missing_raw_no_notice() {
+    let home = tempfile::tempdir().unwrap();
+    let env = docker_env(home.path(), DF);
+    let (_, n) = run(docker::scan, &rule("docker", "docker"), &env);
+    assert!(n.is_empty());
+}
+
+#[test]
+fn brew_cache_finding() {
+    let home = tempfile::tempdir().unwrap();
+    let cache = home.path().join("Library/Caches/Homebrew");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("x"), vec![1u8; 1024 * 1024]).unwrap();
+    let env = FakeEnv::new(home.path()).with_which("brew").with_command(
+        "brew",
+        &["--cache"],
+        ok(&format!("{}\n", cache.display())),
+    );
+    let (f, _) = run(brew::scan, &rule("brew", "brew"), &env);
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].id, "brew:cache");
+    assert_eq!(f[0].risk, Risk::Green);
+    assert!(f[0].bytes >= 1024 * 1024);
+    assert_eq!(
+        f[0].action,
+        Action::Command {
+            program: "brew".into(),
+            args: ["cleanup", "--prune=all", "-s"].map(String::from).to_vec()
+        }
+    );
+}
+
+#[test]
+fn brew_failures_and_empty_give_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let r = rule("brew", "brew");
+    let env = FakeEnv::new(home.path()).with_command("brew", &["--cache"], fail());
+    assert!(run(brew::scan, &r, &env).0.is_empty());
+    let missing = home.path().join("nope");
+    let env = FakeEnv::new(home.path()).with_command(
+        "brew",
+        &["--cache"],
+        ok(&format!("{}\n", missing.display())),
+    );
+    assert!(run(brew::scan, &r, &env).0.is_empty());
+    let empty = home.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let env = FakeEnv::new(home.path()).with_command(
+        "brew",
+        &["--cache"],
+        ok(&format!("{}\n", empty.display())),
+    );
+    assert!(run(brew::scan, &r, &env).0.is_empty());
+}
+
+#[test]
+fn brew_protected_cache_skipped() {
+    let home = tempfile::tempdir().unwrap();
+    let ssh = home.path().join(".ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    fs::write(ssh.join("k"), vec![1u8; 4096]).unwrap();
+    let env = FakeEnv::new(home.path()).with_command(
+        "brew",
+        &["--cache"],
+        ok(&format!("{}\n", ssh.display())),
+    );
+    assert!(run(brew::scan, &rule("brew", "brew"), &env).0.is_empty());
+}
+
+#[test]
+fn ollama_models() {
+    let home = tempfile::tempdir().unwrap();
+    let out = "NAME ID SIZE MODIFIED\nqwen2.5-coder:7b abc 4.7 GB 2 months ago\nbroken row\nsmall:1b def 637 MB 3 days ago\n";
+    let env =
+        FakeEnv::new(home.path())
+            .with_which("ollama")
+            .with_command("ollama", &["list"], ok(out));
+    let (f, _) = run(ollama::scan, &rule("ollama", "ollama"), &env);
+    assert_eq!(f.len(), 2);
+    assert_eq!(f[0].id, "ollama:qwen2.5-coder:7b");
+    assert_eq!(f[0].bytes, 4_700_000_000);
+    assert_eq!(f[0].risk, Risk::Yellow);
+    assert_eq!(
+        f[0].action,
+        Action::Command {
+            program: "ollama".into(),
+            args: vec!["rm".into(), "qwen2.5-coder:7b".into()]
+        }
+    );
+    assert_eq!(f[1].bytes, 637_000_000);
+}
+
+#[test]
+fn ollama_not_running_notice() {
+    let home = tempfile::tempdir().unwrap();
+    let env =
+        FakeEnv::new(home.path())
+            .with_which("ollama")
+            .with_command("ollama", &["list"], fail());
+    let (f, n) = run(ollama::scan, &rule("ollama", "ollama"), &env);
+    assert!(f.is_empty());
+    assert_eq!(n.len(), 1);
+    assert!(n[0].contains("Ollama is not running"));
+}
