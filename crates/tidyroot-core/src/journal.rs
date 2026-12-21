@@ -102,15 +102,16 @@ impl Journal {
     }
 }
 
-/// Items Tidyroot moved to the Trash in a session. Malformed lines are skipped.
+/// Items Tidyroot moved to the Trash in a session. Lines that are not valid
+/// journal JSON (or not valid UTF-8) are skipped; I/O errors are returned.
 pub fn trashed_in_session(session_file: &Path) -> io::Result<Vec<TrashedItem>> {
     let reader = BufReader::new(File::open(session_file)?);
     let mut items = Vec::new();
-    for line in reader.lines() {
-        let Ok(line) = line else { continue };
+    for line in reader.split(b'\n') {
+        let line = line?;
         if let Ok(StoredLine {
             event: JournalEvent::Trashed(item),
-        }) = serde_json::from_str(&line)
+        }) = serde_json::from_slice(&line)
         {
             items.push(item);
         }
@@ -118,16 +119,27 @@ pub fn trashed_in_session(session_file: &Path) -> io::Result<Vec<TrashedItem>> {
     Ok(items)
 }
 
-/// The newest `session-*.jsonl` in `log_dir` (names sort chronologically).
+/// Sort key `(stamp, n)` of `session-YYYYMMDD-HHMMSS[-N].jsonl`; no suffix means 1.
+fn session_key(name: &str) -> Option<(String, u32)> {
+    let rest = name.strip_prefix("session-")?.strip_suffix(".jsonl")?;
+    let (stamp, n) = match rest.get(15..) {
+        None | Some("") => (rest, 1),
+        Some(suffix) => (rest.get(..15)?, suffix.strip_prefix('-')?.parse().ok()?),
+    };
+    let (date, time) = stamp.split_once('-')?;
+    let digits = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(date, 8) && digits(time, 6)).then(|| (stamp.to_string(), n))
+}
+
+/// The newest `session-*.jsonl` in `log_dir`, ordered by `(timestamp, collision suffix)`.
 pub fn latest_session(log_dir: &Path) -> Option<PathBuf> {
     fs::read_dir(log_dir)
         .ok()?
         .filter_map(Result::ok)
-        .filter(|e| {
-            let n = e.file_name();
-            let n = n.to_string_lossy();
-            n.starts_with("session-") && n.ends_with(".jsonl")
+        .filter_map(|e| {
+            let key = session_key(e.file_name().to_str()?)?;
+            Some((key, e.path()))
         })
-        .map(|e| e.path())
         .max()
+        .map(|(_, path)| path)
 }

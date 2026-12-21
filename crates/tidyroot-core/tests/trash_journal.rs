@@ -170,3 +170,79 @@ fn latest_session_picks_newest() {
     assert_eq!(p.file_name().unwrap(), "session-20261221-101500.jsonl");
     assert!(latest_session(&tmp.path().join("none")).is_none());
 }
+
+#[test]
+fn latest_session_orders_collision_suffixes_numerically() {
+    let tmp = tempfile::tempdir().unwrap();
+    for n in [
+        "session-20261221-101010.jsonl",
+        "session-20261221-101010-2.jsonl",
+        "session-20261221-101010-10.jsonl",
+    ] {
+        fs::write(tmp.path().join(n), "").unwrap();
+    }
+    let p = latest_session(tmp.path()).unwrap();
+    assert_eq!(p.file_name().unwrap(), "session-20261221-101010-10.jsonl");
+
+    fs::write(tmp.path().join("session-20261221-101011.jsonl"), "").unwrap();
+    let p = latest_session(tmp.path()).unwrap();
+    assert_eq!(p.file_name().unwrap(), "session-20261221-101011.jsonl");
+}
+
+#[test]
+fn latest_session_unsuffixed_beats_nothing_and_ignores_unparsable() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("session-20261221-101010.jsonl"), "").unwrap();
+    fs::write(tmp.path().join("session-zzzz.jsonl"), "").unwrap();
+    fs::write(tmp.path().join("session-20261221-101010-x.jsonl"), "").unwrap();
+    let p = latest_session(tmp.path()).unwrap();
+    assert_eq!(p.file_name().unwrap(), "session-20261221-101010.jsonl");
+}
+
+#[test]
+fn trashed_in_session_returns_io_error_on_unreadable_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A directory opens fine on Unix but reading it fails; must be an Err, not Ok(empty).
+    assert!(trashed_in_session(tmp.path()).is_err());
+}
+
+#[test]
+fn trashed_in_session_skips_invalid_utf8_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = Journal::create(tmp.path()).unwrap();
+    j.record(&JournalEvent::Trashed(item("a"))).unwrap();
+    let p = j.path().to_path_buf();
+    drop(j);
+    let mut bytes = fs::read(&p).unwrap();
+    bytes.extend_from_slice(b"\xff\xfe bad\n");
+    fs::write(&p, bytes).unwrap();
+    assert_eq!(trashed_in_session(&p).unwrap().len(), 1);
+}
+
+#[test]
+fn trash_symlink_to_directory_moves_link_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("realdir");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("keep.txt"), "k").unwrap();
+    let link = tmp.path().join("tidyroot-test-dirlink");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    let mut guard = TrashGuard::new();
+    let res = move_to_trash(&link).unwrap();
+    guard.set(&res);
+    assert!(dir.join("keep.txt").exists());
+    assert!(fs::symlink_metadata(&link).is_err());
+    assert!(fs::symlink_metadata(&res).unwrap().file_type().is_symlink());
+}
+
+#[test]
+fn trash_dangling_symlink_moves_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let link = tmp.path().join("tidyroot-test-dangling");
+    std::os::unix::fs::symlink(tmp.path().join("gone"), &link).unwrap();
+    let mut guard = TrashGuard::new();
+    let res = move_to_trash(&link).unwrap();
+    guard.set(&res);
+    assert!(fs::symlink_metadata(&link).is_err());
+    assert!(fs::symlink_metadata(&res).unwrap().file_type().is_symlink());
+}
