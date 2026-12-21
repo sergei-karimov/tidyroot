@@ -1,0 +1,327 @@
+//! Git worktrees strategy. A worktree is offered only when nothing in it can be lost:
+//! every uncertain or failed check omits the worktree (fail closed).
+
+use crate::env::Env;
+use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
+use crate::i18n::Localized;
+use crate::protected::is_protected;
+use crate::rules::{Kind, Risk, Rule};
+use crate::size::allocated_size;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+const MAX_DEPTH: usize = 4;
+const SKIP_DIRS: [&str; 3] = [".git", "node_modules", "target"];
+/// Ignored top-level entries that are plain build output: not worth listing as at-risk files.
+const ARTIFACT_DIRS: [&str; 10] = [
+    "target",
+    "node_modules",
+    "build",
+    ".dart_tool",
+    ".venv",
+    ".gradle",
+    "bin",
+    "obj",
+    "dist",
+    ".next",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeStatus {
+    pub branch: Option<String>,
+    pub uncommitted: usize,
+    pub unpushed: usize,
+    pub merged_into_base: Option<bool>,
+    pub last_fetch: Option<SystemTime>,
+    pub ignored_non_artifacts: Vec<String>,
+}
+
+/// Directories containing a `.git` directory (not a `.git` file), at most 4 levels below a root.
+pub fn find_repos(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        walk(root, 0, &mut seen, &mut out);
+    }
+    out
+}
+
+fn walk(dir: &Path, depth: usize, seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
+    let is_repo = std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_dir());
+    if is_repo && seen.insert(dir.to_path_buf()) {
+        out.push(dir.to_path_buf());
+    }
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.filter_map(Result::ok) {
+        let name = e.file_name();
+        let skip = SKIP_DIRS.iter().any(|s| OsStr::new(s) == name);
+        if !skip && e.file_type().is_ok_and(|t| t.is_dir()) {
+            walk(&e.path(), depth + 1, seen, out);
+        }
+    }
+}
+
+/// Runs `git -C dir args...`; a spawn error or non-zero exit is an error.
+fn git(env: &dyn Env, dir: &Path, args: &[&str]) -> io::Result<String> {
+    let (ok, stdout, stderr) = git_raw(env, dir, args)?;
+    if ok {
+        Ok(stdout)
+    } else {
+        Err(io::Error::other(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            stderr.trim()
+        )))
+    }
+}
+
+fn git_raw(env: &dyn Env, dir: &Path, args: &[&str]) -> io::Result<(bool, String, String)> {
+    let dir = dir
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 path"))?;
+    let mut full = vec!["-C", dir];
+    full.extend_from_slice(args);
+    let out = env.run("git", &full, None)?;
+    Ok((out.success, out.stdout, out.stderr))
+}
+
+pub fn worktree_status(env: &dyn Env, wt: &Path, repo: &Path) -> io::Result<WorktreeStatus> {
+    let uncommitted = git(env, wt, &["status", "--porcelain"])?.lines().count();
+    let count = git(
+        env,
+        wt,
+        &["rev-list", "--count", "HEAD", "--not", "--remotes"],
+    )?;
+    let unpushed = count
+        .trim()
+        .parse()
+        .map_err(|_| io::Error::other(format!("unexpected rev-list output: {count:?}")))?;
+    // `-z` avoids path quoting; records are NUL-separated.
+    let status = git(
+        env,
+        wt,
+        &["status", "--porcelain", "-z", "--ignored=matching"],
+    )?;
+    let ignored_non_artifacts = status
+        .split('\0')
+        .filter_map(|r| r.strip_prefix("!! "))
+        .map(|p| p.strip_suffix('/').unwrap_or(p))
+        .filter(|p| {
+            let first = p.split('/').next().unwrap_or(p);
+            !ARTIFACT_DIRS.contains(&first)
+        })
+        .map(str::to_string)
+        .collect();
+    // Display only: a failure here never affects safety.
+    let branch = git(env, wt, &["branch", "--show-current"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(WorktreeStatus {
+        branch,
+        uncommitted,
+        unpushed,
+        merged_into_base: merged_into_base(env, wt, repo),
+        last_fetch: last_fetch(env, wt),
+        ignored_non_artifacts,
+    })
+}
+
+fn base_ref(env: &dyn Env, repo: &Path) -> Option<String> {
+    if let Ok(s) = git(
+        env,
+        repo,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    ) {
+        let s = s.trim();
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    ["origin/main", "origin/master", "main", "master"]
+        .into_iter()
+        .find(|r| git(env, repo, &["rev-parse", "--verify", "--quiet", r]).is_ok())
+        .map(str::to_string)
+}
+
+/// Informational only: `None` whenever it cannot be determined.
+fn merged_into_base(env: &dyn Env, wt: &Path, repo: &Path) -> Option<bool> {
+    let base = base_ref(env, repo)?;
+    let (ok, _, stderr) = git_raw(env, wt, &["merge-base", "--is-ancestor", "HEAD", &base]).ok()?;
+    // Exit 1 means "not an ancestor" (silent); other failures print an error.
+    (ok || stderr.trim().is_empty()).then_some(ok)
+}
+
+fn last_fetch(env: &dyn Env, wt: &Path) -> Option<SystemTime> {
+    let common = git(env, wt, &["rev-parse", "--git-common-dir"]).ok()?;
+    let common = wt.join(common.trim_end_matches('\n'));
+    std::fs::metadata(common.join("FETCH_HEAD"))
+        .ok()?
+        .modified()
+        .ok()
+}
+
+pub fn block_for(status: &WorktreeStatus) -> Option<BlockReason> {
+    if status.uncommitted > 0 {
+        Some(BlockReason::Uncommitted {
+            files: status.uncommitted,
+        })
+    } else if status.unpushed > 0 {
+        Some(BlockReason::Unpushed {
+            commits: status.unpushed,
+        })
+    } else {
+        None
+    }
+}
+
+/// Linked worktrees of `repo` that may be offered: not main, bare, prunable or locked.
+fn list_worktrees(env: &dyn Env, repo: &Path) -> io::Result<Vec<PathBuf>> {
+    let out = git(env, repo, &["worktree", "list", "--porcelain"])?;
+    let mut paths = Vec::new();
+    for (i, record) in out.split("\n\n").enumerate() {
+        if i == 0 {
+            continue; // main worktree
+        }
+        let mut path = None;
+        let mut skip = false;
+        for line in record.lines() {
+            let key = line.split(' ').next().unwrap_or(line);
+            match key {
+                "worktree" => path = line.strip_prefix("worktree ").map(PathBuf::from),
+                "bare" | "prunable" | "locked" => skip = true,
+                _ => {}
+            }
+        }
+        if let (Some(p), false) = (path, skip) {
+            paths.push(p);
+        }
+    }
+    Ok(paths)
+}
+
+/// `YYYY-MM-DD` (UTC) of `t`.
+fn format_date(t: SystemTime) -> String {
+    let secs = t
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    let z = (secs / 86400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
+    if !matches!(rule.kind, Kind::GitWorktrees) {
+        return;
+    }
+    let env = ctx.env;
+    let home = env.home();
+    let canon_home = home.canonicalize().ok();
+    let rel = |p: &Path| -> String {
+        let r = p
+            .strip_prefix(home)
+            .ok()
+            .or_else(|| canon_home.as_deref().and_then(|h| p.strip_prefix(h).ok()))
+            .unwrap_or(p);
+        r.display().to_string()
+    };
+    let notice = |out: &mut dyn FnMut(ScanEvent), msg: String| {
+        out(ScanEvent::Notice {
+            rule_id: rule.id.clone(),
+            category: rule.category,
+            message: Localized::en(msg),
+        });
+    };
+    let mut seen = HashSet::new();
+    for repo in find_repos(&ctx.config.project_roots) {
+        let worktrees = match list_worktrees(env, &repo) {
+            Ok(w) => w,
+            Err(e) => {
+                notice(out, format!("Skipped worktrees of {}: {e}", repo.display()));
+                continue;
+            }
+        };
+        for wt in worktrees {
+            // git prints canonical paths; keep them under `home` as the user knows it.
+            let wt = match canon_home.as_deref().and_then(|h| wt.strip_prefix(h).ok()) {
+                Some(r) if !wt.starts_with(home) => home.join(r),
+                _ => wt,
+            };
+            if !seen.insert(wt.clone()) || is_protected(&wt, home) {
+                continue;
+            }
+            let status = match worktree_status(env, &wt, &repo) {
+                Ok(s) => s,
+                Err(e) => {
+                    notice(
+                        out,
+                        format!(
+                            "Skipped worktree {}: cannot verify it is safe ({e})",
+                            wt.display()
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let mut detail = vec![
+                format!(
+                    "branch: {}",
+                    status.branch.as_deref().unwrap_or("(detached)")
+                ),
+                format!(
+                    "merged: {}",
+                    match status.merged_into_base {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "unknown",
+                    }
+                ),
+                format!(
+                    "last fetch: {}",
+                    status.last_fetch.map_or("never".to_string(), format_date)
+                ),
+            ];
+            detail.extend(
+                status
+                    .ignored_non_artifacts
+                    .iter()
+                    .map(|p| format!("ignored: {p}")),
+            );
+            let size = allocated_size(&wt);
+            out(ScanEvent::Finding(Finding {
+                id: format!("{}:{}", rule.id, rel(&wt)),
+                rule_id: rule.id.clone(),
+                category: rule.category,
+                risk: Risk::Red,
+                title: rule.title.clone(),
+                description: rule.description.clone(),
+                after_delete: rule.after_delete.clone(),
+                detail,
+                bytes: size.bytes,
+                size_partial: size.partial,
+                blocked: block_for(&status),
+                action: Action::Worktree {
+                    repo: repo.clone(),
+                    path: wt.clone(),
+                },
+                last_modified: std::fs::metadata(&wt).and_then(|m| m.modified()).ok(),
+            }));
+        }
+    }
+}
