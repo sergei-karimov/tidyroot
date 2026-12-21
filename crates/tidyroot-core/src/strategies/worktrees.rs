@@ -31,11 +31,15 @@ const ARTIFACT_DIRS: [&str; 10] = [
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeStatus {
+    /// `None` with `branch_known` is a detached HEAD.
     pub branch: Option<String>,
+    pub branch_known: bool,
     pub uncommitted: usize,
     pub unpushed: usize,
     pub merged_into_base: Option<bool>,
+    /// `None` with `last_fetch_known` means the repository was never fetched.
     pub last_fetch: Option<SystemTime>,
+    pub last_fetch_known: bool,
     pub ignored_non_artifacts: Vec<String>,
 }
 
@@ -93,8 +97,71 @@ fn git_raw(env: &dyn Env, dir: &Path, args: &[&str]) -> io::Result<(bool, String
     Ok((out.success, out.stdout, out.stderr))
 }
 
+/// Status flags forced on every read so the user's git config cannot hide changes.
+const STATUS_FLAGS: [&str; 3] = [
+    "--porcelain",
+    "--untracked-files=all",
+    "--ignore-submodules=none",
+];
+
+/// Gitdir entries that mean an operation is in progress.
+const IN_PROGRESS: [&str; 6] = [
+    "rebase-merge",
+    "rebase-apply",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+];
+
+fn unsafe_state(msg: String) -> io::Error {
+    io::Error::other(msg)
+}
+
+/// Refuses worktrees whose state this tool does not inspect.
+fn check_inspectable(env: &dyn Env, wt: &Path) -> io::Result<()> {
+    let top = git(env, wt, &["rev-parse", "--show-toplevel"])?;
+    let top = PathBuf::from(top.trim_end_matches('\n'));
+    match (top.canonicalize(), wt.canonicalize()) {
+        (Ok(a), Ok(b)) if a == b => {}
+        _ => {
+            return Err(unsafe_state(format!(
+                "git top-level {} differs from the worktree path",
+                top.display()
+            )));
+        }
+    }
+    let gitdir = git(env, wt, &["rev-parse", "--git-dir"])?;
+    let gitdir = wt.join(gitdir.trim_end_matches('\n'));
+    if let Some(name) = IN_PROGRESS.iter().find(|n| gitdir.join(n).exists()) {
+        return Err(unsafe_state(format!(
+            "an operation is in progress ({name}); not inspected"
+        )));
+    }
+    if wt.join(".gitmodules").exists() || !git(env, wt, &["submodule", "status"])?.trim().is_empty()
+    {
+        return Err(unsafe_state(
+            "contains submodules — not inspected".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Tracked files hidden from `status` via `--skip-worktree` / `--assume-unchanged`.
+fn hidden_tracked(env: &dyn Env, wt: &Path) -> io::Result<usize> {
+    let out = git(env, wt, &["ls-files", "-v", "-z"])?;
+    Ok(out
+        .split('\0')
+        .filter_map(|r| r.chars().next())
+        .filter(|c| *c == 'S' || c.is_ascii_lowercase())
+        .count())
+}
+
 pub fn worktree_status(env: &dyn Env, wt: &Path, repo: &Path) -> io::Result<WorktreeStatus> {
-    let uncommitted = git(env, wt, &["status", "--porcelain"])?.lines().count();
+    check_inspectable(env, wt)?;
+    let mut args = vec!["status"];
+    args.extend(STATUS_FLAGS);
+    let uncommitted = git(env, wt, &args)?.lines().count() + hidden_tracked(env, wt)?;
     let count = git(
         env,
         wt,
@@ -105,11 +172,8 @@ pub fn worktree_status(env: &dyn Env, wt: &Path, repo: &Path) -> io::Result<Work
         .parse()
         .map_err(|_| io::Error::other(format!("unexpected rev-list output: {count:?}")))?;
     // `-z` avoids path quoting; records are NUL-separated.
-    let status = git(
-        env,
-        wt,
-        &["status", "--porcelain", "-z", "--ignored=matching"],
-    )?;
+    args.extend(["-z", "--ignored=matching"]);
+    let status = git(env, wt, &args)?;
     let ignored_non_artifacts = status
         .split('\0')
         .filter_map(|r| r.strip_prefix("!! "))
@@ -123,14 +187,16 @@ pub fn worktree_status(env: &dyn Env, wt: &Path, repo: &Path) -> io::Result<Work
     // Display only: a failure here never affects safety.
     let branch = git(env, wt, &["branch", "--show-current"])
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .map(|s| s.trim().to_string());
+    let last_fetch = last_fetch(env, wt);
     Ok(WorktreeStatus {
-        branch,
+        branch_known: branch.is_some(),
+        branch: branch.filter(|s| !s.is_empty()),
         uncommitted,
         unpushed,
         merged_into_base: merged_into_base(env, wt, repo),
-        last_fetch: last_fetch(env, wt),
+        last_fetch_known: last_fetch.is_some(),
+        last_fetch: last_fetch.flatten(),
         ignored_non_artifacts,
     })
 }
@@ -160,13 +226,15 @@ fn merged_into_base(env: &dyn Env, wt: &Path, repo: &Path) -> Option<bool> {
     (ok || stderr.trim().is_empty()).then_some(ok)
 }
 
-fn last_fetch(env: &dyn Env, wt: &Path) -> Option<SystemTime> {
+/// Outer `None`: could not be determined. Inner `None`: `FETCH_HEAD` does not exist.
+fn last_fetch(env: &dyn Env, wt: &Path) -> Option<Option<SystemTime>> {
     let common = git(env, wt, &["rev-parse", "--git-common-dir"]).ok()?;
     let common = wt.join(common.trim_end_matches('\n'));
-    std::fs::metadata(common.join("FETCH_HEAD"))
-        .ok()?
-        .modified()
-        .ok()
+    match std::fs::metadata(common.join("FETCH_HEAD")) {
+        Ok(m) => m.modified().ok().map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
 }
 
 pub fn block_for(status: &WorktreeStatus) -> Option<BlockReason> {
@@ -185,24 +253,24 @@ pub fn block_for(status: &WorktreeStatus) -> Option<BlockReason> {
 
 /// Linked worktrees of `repo` that may be offered: not main, bare, prunable or locked.
 fn list_worktrees(env: &dyn Env, repo: &Path) -> io::Result<Vec<PathBuf>> {
-    let out = git(env, repo, &["worktree", "list", "--porcelain"])?;
+    let out = git(env, repo, &["worktree", "list", "--porcelain", "-z"])?;
+    // NUL-separated fields; an empty field ends a record.
     let mut paths = Vec::new();
-    for (i, record) in out.split("\n\n").enumerate() {
-        if i == 0 {
-            continue; // main worktree
-        }
-        let mut path = None;
-        let mut skip = false;
-        for line in record.lines() {
-            let key = line.split(' ').next().unwrap_or(line);
-            match key {
-                "worktree" => path = line.strip_prefix("worktree ").map(PathBuf::from),
-                "bare" | "prunable" | "locked" => skip = true,
-                _ => {}
+    let (mut path, mut skip, mut first) = (None, false, true);
+    for field in out.split('\0') {
+        if field.is_empty() {
+            if !first && let (Some(p), false) = (path.take(), skip) {
+                paths.push(p);
             }
+            // The first record is the main worktree.
+            first = false;
+            (path, skip) = (None, false);
+            continue;
         }
-        if let (Some(p), false) = (path, skip) {
-            paths.push(p);
+        match field.split(' ').next().unwrap_or(field) {
+            "worktree" => path = field.strip_prefix("worktree ").map(PathBuf::from),
+            "bare" | "prunable" | "locked" => skip = true,
+            _ => {}
         }
     }
     Ok(paths)
@@ -282,7 +350,11 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             let mut detail = vec![
                 format!(
                     "branch: {}",
-                    status.branch.as_deref().unwrap_or("(detached)")
+                    match (&status.branch, status.branch_known) {
+                        (Some(b), _) => b.as_str(),
+                        (None, true) => "(detached)",
+                        (None, false) => "unknown",
+                    }
                 ),
                 format!(
                     "merged: {}",
@@ -294,7 +366,11 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
                 ),
                 format!(
                     "last fetch: {}",
-                    status.last_fetch.map_or("never".to_string(), format_date)
+                    match (status.last_fetch, status.last_fetch_known) {
+                        (Some(t), _) => format_date(t),
+                        (None, true) => "never".to_string(),
+                        (None, false) => "unknown".to_string(),
+                    }
                 ),
             ];
             detail.extend(

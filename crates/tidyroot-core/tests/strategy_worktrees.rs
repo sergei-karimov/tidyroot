@@ -306,3 +306,173 @@ fn find_repos_rules() {
     want.sort();
     assert_eq!(got, want);
 }
+
+fn scan_with(fx: &Fx, env: &dyn Env) -> (Vec<Finding>, Vec<String>) {
+    run_scan(fx, env)
+}
+
+fn failing() -> CmdOutput {
+    CmdOutput {
+        success: false,
+        stdout: String::new(),
+        stderr: "boom".into(),
+    }
+}
+
+#[test]
+fn user_config_hiding_untracked_and_submodules_does_not_hide_changes() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    git(
+        fx.h(),
+        &fx.repo,
+        &["config", "status.showUntrackedFiles", "no"],
+    );
+    git(
+        fx.h(),
+        &fx.repo,
+        &["config", "diff.ignoreSubmodules", "all"],
+    );
+    fs::write(wt.join("new.txt"), "x").unwrap();
+    let f = scan(&fx);
+    assert_eq!(f[0].blocked, Some(BlockReason::Uncommitted { files: 1 }));
+}
+
+#[test]
+fn skip_worktree_modified_file_blocks() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    git(fx.h(), &wt, &["update-index", "--skip-worktree", "README"]);
+    fs::write(wt.join("README"), "changed").unwrap();
+    let f = scan(&fx);
+    assert_eq!(f[0].blocked, Some(BlockReason::Uncommitted { files: 1 }));
+}
+
+#[test]
+fn assume_unchanged_modified_file_blocks() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    git(
+        fx.h(),
+        &wt,
+        &["update-index", "--assume-unchanged", "README"],
+    );
+    fs::write(wt.join("README"), "changed").unwrap();
+    let f = scan(&fx);
+    assert_eq!(f[0].blocked, Some(BlockReason::Uncommitted { files: 1 }));
+}
+
+#[test]
+fn worktree_with_submodule_is_skipped_with_notice() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    let sub = fx.h().join("subsrc");
+    fs::create_dir_all(&sub).unwrap();
+    git(fx.h(), &sub, &["init"]);
+    fs::write(sub.join("f"), "1").unwrap();
+    git(fx.h(), &sub, &["add", "."]);
+    git(fx.h(), &sub, &["commit", "-m", "s"]);
+    git(
+        fx.h(),
+        &wt,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(fx.h(), &wt, &["commit", "-m", "add sub"]);
+    git(fx.h(), &wt, &["push"]);
+    let env = FakeEnv::new(fx.h());
+    let (f, n) = run_scan(&fx, &env);
+    assert!(f.is_empty());
+    assert_eq!(n.len(), 1);
+    assert!(n[0].contains("submodules"), "{}", n[0]);
+}
+
+#[test]
+fn in_progress_operation_is_skipped_with_notice() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    let gitdir = git(fx.h(), &wt, &["rev-parse", "--absolute-git-dir"]);
+    fs::write(Path::new(gitdir.trim()).join("MERGE_HEAD"), "0").unwrap();
+    let env = FakeEnv::new(fx.h());
+    let (f, n) = scan_with(&fx, &env);
+    assert!(f.is_empty());
+    assert_eq!(n.len(), 1);
+    assert!(n[0].contains("MERGE_HEAD"), "{}", n[0]);
+}
+
+#[test]
+fn toplevel_mismatch_is_skipped_with_notice() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    let env = FakeEnv::new(fx.h()).with_command(
+        "git",
+        &[
+            "-C",
+            &wt.display().to_string(),
+            "rev-parse",
+            "--show-toplevel",
+        ],
+        CmdOutput {
+            success: true,
+            stdout: "/somewhere/else\n".into(),
+            stderr: String::new(),
+        },
+    );
+    let (f, n) = scan_with(&fx, &env);
+    assert!(f.is_empty());
+    assert_eq!(n.len(), 1);
+}
+
+#[test]
+fn detached_head_pushed_selectable_new_commit_blocked() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    git(fx.h(), &wt, &["checkout", "--detach"]);
+    let f = scan(&fx);
+    assert_eq!(f[0].blocked, None);
+    assert!(f[0].detail.contains(&"branch: (detached)".to_string()));
+    fs::write(wt.join("a.txt"), "x").unwrap();
+    git(fx.h(), &wt, &["add", "."]);
+    git(fx.h(), &wt, &["commit", "-m", "d"]);
+    let f = scan(&fx);
+    assert_eq!(f[0].blocked, Some(BlockReason::Unpushed { commits: 1 }));
+}
+
+#[test]
+fn worktree_nested_inside_main_repo() {
+    let fx = setup();
+    let wt = fx.repo.join(".worktrees/x");
+    git(
+        fx.h(),
+        &fx.repo,
+        &["worktree", "add", wt.to_str().unwrap(), "-b", "feat"],
+    );
+    git(fx.h(), &wt, &["push", "-u", "origin", "feat"]);
+    let f = scan(&fx);
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].blocked, None);
+}
+
+#[test]
+fn unknown_branch_and_fetch_are_reported_as_unknown() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    let w = wt.display().to_string();
+    let env = FakeEnv::new(fx.h())
+        .with_command("git", &["-C", &w, "branch", "--show-current"], failing())
+        .with_command(
+            "git",
+            &["-C", &w, "rev-parse", "--git-common-dir"],
+            failing(),
+        );
+    let (f, n) = run_scan(&fx, &env);
+    assert!(n.is_empty());
+    assert!(f[0].detail.contains(&"branch: unknown".to_string()));
+    assert!(f[0].detail.contains(&"last fetch: unknown".to_string()));
+}
