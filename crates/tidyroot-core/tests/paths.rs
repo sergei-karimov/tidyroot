@@ -111,3 +111,89 @@ fn symlink_to_outside_home_is_protected() {
     std::os::unix::fs::symlink(&out, home.join("link")).unwrap();
     assert!(is_protected(&home.join("link"), &home));
 }
+
+#[test]
+fn protected_entry_behind_symlink_is_protected() {
+    let (_t, home) = setup();
+    fs::create_dir_all(home.join("dotfiles/gnupg")).unwrap();
+    fs::write(home.join("dotfiles/gnupg/secring"), "x").unwrap();
+    std::os::unix::fs::symlink(home.join("dotfiles/gnupg"), home.join(".gnupg")).unwrap();
+    for p in ["dotfiles", "dotfiles/gnupg", "dotfiles/gnupg/secring"] {
+        assert!(is_protected(&home.join(p), &home), "{p}");
+    }
+    assert!(!is_protected(&home.join("other"), &home));
+}
+
+#[test]
+fn adbkey_behind_symlink_is_protected() {
+    let (_t, home) = setup();
+    fs::create_dir_all(home.join(".android")).unwrap();
+    fs::create_dir_all(home.join("keys")).unwrap();
+    fs::write(home.join("keys/real"), "x").unwrap();
+    std::os::unix::fs::symlink(home.join("keys/real"), home.join(".android/adbkey")).unwrap();
+    assert!(is_protected(&home.join("keys/real"), &home));
+}
+
+struct Restore(PathBuf);
+impl Drop for Restore {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn unreadable_ancestor_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, home) = setup();
+    let out = t.path().join("outside");
+    fs::create_dir_all(&out).unwrap();
+    let locked = home.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    std::os::unix::fs::symlink(&out, locked.join("esc")).unwrap();
+    let _guard = Restore(locked.clone());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(is_protected(&locked.join("esc"), &home));
+    assert!(is_protected(&locked.join("esc/x"), &home));
+}
+
+#[test]
+fn symlink_loop_fails_closed() {
+    let (_t, home) = setup();
+    std::os::unix::fs::symlink(home.join("b"), home.join("a")).unwrap();
+    std::os::unix::fs::symlink(home.join("a"), home.join("b")).unwrap();
+    assert!(is_protected(&home.join("a/x"), &home));
+}
+
+#[test]
+fn inside_git_is_protected() {
+    let (_t, home) = setup();
+    fs::create_dir_all(home.join("proj/.git/objects")).unwrap();
+    assert!(is_protected(&home.join("proj/.git/objects"), &home));
+    assert!(is_protected(&home.join("proj/.git/not/yet"), &home));
+}
+
+#[test]
+fn expand_requires_absolute() {
+    let (_t, home) = setup();
+    assert!(expand("Cargo.toml", &home).is_empty());
+    assert!(expand("~nobody/x", &home).is_empty());
+}
+
+#[test]
+fn intermediate_symlink_trailing_slash_and_case() {
+    let (_t, home) = setup();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    fs::write(home.join(".ssh/id_ed25519"), "x").unwrap();
+    std::os::unix::fs::symlink(home.join(".ssh"), home.join("l")).unwrap();
+    assert!(is_protected(&home.join("l/id_ed25519"), &home));
+    assert!(is_protected(
+        &PathBuf::from(format!("{}/.ssh/", home.display())),
+        &home
+    ));
+    let upper = home.join(".SSH");
+    if upper.canonicalize().ok() == home.join(".ssh").canonicalize().ok() {
+        assert!(is_protected(&upper, &home));
+        assert!(is_protected(&upper.join("id_ed25519"), &home));
+    }
+}

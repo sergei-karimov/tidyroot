@@ -13,6 +13,9 @@ pub fn expand(pattern: &str, home: &Path) -> Vec<PathBuf> {
     } else {
         pattern.to_string()
     };
+    if !Path::new(&full).is_absolute() {
+        return Vec::new();
+    }
     let Ok(paths) = glob::glob_with(&full, glob::MatchOptions::default()) else {
         return Vec::new();
     };
@@ -23,19 +26,20 @@ pub fn expand(pattern: &str, home: &Path) -> Vec<PathBuf> {
 }
 
 /// Canonicalizes the longest existing ancestor and appends the rest lexically.
-pub(crate) fn canonicalize_lenient(path: &Path) -> PathBuf {
+/// Only "not found" falls back to the parent; any other error (permissions,
+/// symlink loop, ...) yields `None` so callers can fail closed.
+pub(crate) fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
     let mut rest = Vec::new();
     let mut cur = path;
     loop {
-        if let Ok(c) = cur.canonicalize() {
-            return rest.iter().rev().fold(c, |acc, p| acc.join(p));
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(parent), Some(name)) => {
+        match cur.canonicalize() {
+            Ok(c) => return Some(rest.iter().rev().fold(c, |acc, p| acc.join(p))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (parent, name) = (cur.parent()?, cur.file_name()?);
                 rest.push(name.to_owned());
                 cur = parent;
             }
-            _ => return path.to_path_buf(),
+            Err(_) => return None,
         }
     }
 }
