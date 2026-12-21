@@ -277,7 +277,7 @@ fn list_worktrees(env: &dyn Env, repo: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// `YYYY-MM-DD` (UTC) of `t`.
-fn format_date(t: SystemTime) -> String {
+pub(crate) fn format_date(t: SystemTime) -> String {
     let secs = t
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)

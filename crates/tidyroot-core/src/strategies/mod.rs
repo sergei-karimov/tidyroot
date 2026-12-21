@@ -3,5 +3,7 @@ pub mod brew;
 pub mod docker;
 pub mod ollama;
 pub mod paths;
+pub mod unused_apps;
 pub mod versioned;
+pub mod vscode;
 pub mod worktrees;

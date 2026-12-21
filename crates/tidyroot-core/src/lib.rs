@@ -15,5 +15,5 @@ pub use config::Config;
 pub use env::{CmdOutput, Env, ProcessInfo, SystemEnv, is_app_running};
 pub use finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent, rule_detected};
 pub use paths::expand;
-pub use protected::is_protected;
+pub use protected::{is_deletable_app_bundle, is_protected};
 pub use size::{SizeResult, allocated_size};

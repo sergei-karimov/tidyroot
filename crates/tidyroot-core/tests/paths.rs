@@ -217,3 +217,26 @@ fn dangling_adbkey_is_scoped() {
     assert!(is_protected(&home.join(".android"), &home));
     assert!(is_protected(&home.join("gone"), &home));
 }
+
+#[test]
+fn deletable_app_bundle_rules() {
+    use tidyroot_core::is_deletable_app_bundle;
+    let t = tempfile::tempdir().unwrap();
+    let apps = t.path().join("Applications");
+    fs::create_dir_all(apps.join("X.app/Contents")).unwrap();
+    fs::create_dir_all(apps.join("plain")).unwrap();
+    std::os::unix::fs::symlink(apps.join("X.app"), apps.join("Link.app")).unwrap();
+    let dirs = vec![apps.clone()];
+    assert!(is_deletable_app_bundle(&apps.join("X.app"), &dirs));
+    assert!(!is_deletable_app_bundle(&apps.join("Link.app"), &dirs));
+    assert!(!is_deletable_app_bundle(
+        &apps.join("X.app/Contents"),
+        &dirs
+    ));
+    assert!(!is_deletable_app_bundle(&apps.join("plain"), &dirs));
+    assert!(!is_deletable_app_bundle(
+        &apps.join("X.app"),
+        &[t.path().to_path_buf()]
+    ));
+    assert!(!is_deletable_app_bundle(&apps.join("sub/../X.app"), &dirs));
+}

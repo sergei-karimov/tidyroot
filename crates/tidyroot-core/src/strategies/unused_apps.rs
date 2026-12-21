@@ -1,0 +1,78 @@
+//! Applications not opened for a long time, plus their leftovers.
+
+use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
+use crate::paths::expand;
+use crate::protected::{is_deletable_app_bundle, is_protected};
+use crate::rules::{Kind, Risk, Rule};
+use crate::size::allocated_size;
+use crate::strategies::worktrees::format_date;
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::time::Duration;
+
+fn writable(dir: &Path) -> bool {
+    CString::new(dir.as_os_str().as_bytes())
+        // SAFETY: `c` is a valid NUL-terminated string for the duration of the call.
+        .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+}
+
+pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
+    let Kind::UnusedApps { apps } = &rule.kind else {
+        return;
+    };
+    let home = ctx.env.home();
+    let dirs = ctx.env.applications_dirs();
+    let now = ctx.env.now();
+    let limit = Duration::from_secs(u64::from(ctx.config.unused_app_days) * 86400);
+    for app in apps {
+        let Some(bundle) = dirs
+            .iter()
+            .map(|d| d.join(&app.bundle))
+            .find(|p| std::fs::symlink_metadata(p).is_ok())
+        else {
+            continue;
+        };
+        let last_used = ctx.env.app_last_used(&bundle);
+        let unused = last_used.is_none_or(|t| now.duration_since(t).is_ok_and(|age| age > limit));
+        if !unused || !is_deletable_app_bundle(&bundle, &dirs) {
+            continue;
+        }
+        let mut paths = vec![bundle.clone()];
+        for pattern in &app.leftovers {
+            for p in expand(pattern, home) {
+                if !paths.contains(&p) && !is_protected(&p, home) {
+                    paths.push(p);
+                }
+            }
+        }
+        let (mut bytes, mut partial) = (0, false);
+        for p in &paths {
+            let s = allocated_size(p);
+            bytes += s.bytes;
+            partial |= s.partial;
+        }
+        let blocked = bundle
+            .parent()
+            .is_some_and(|d| !writable(d))
+            .then_some(BlockReason::NotWritable);
+        out(ScanEvent::Finding(Finding {
+            id: format!("{}:{}", rule.id, app.bundle),
+            rule_id: rule.id.clone(),
+            category: rule.category,
+            risk: Risk::Yellow,
+            title: rule.title.clone(),
+            description: rule.description.clone(),
+            after_delete: rule.after_delete.clone(),
+            detail: vec![match last_used {
+                Some(t) => format!("last used: {}", format_date(t)),
+                None => "last used: never".to_string(),
+            }],
+            bytes,
+            size_partial: partial,
+            blocked,
+            action: Action::Trash { paths },
+            last_modified: last_used,
+        }));
+    }
+}
