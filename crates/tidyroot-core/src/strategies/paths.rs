@@ -12,9 +12,10 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         return;
     };
     let home = ctx.env.home();
+    let mut seen = std::collections::HashSet::new();
     for pattern in paths {
         for path in expand(pattern, home) {
-            if is_protected(&path, home) {
+            if !seen.insert(path.clone()) || is_protected(&path, home) {
                 continue;
             }
             let meta = std::fs::symlink_metadata(&path);

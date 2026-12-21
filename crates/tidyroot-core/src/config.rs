@@ -16,20 +16,23 @@ const DEFAULT_ROOTS: [&str; 8] = [
     "repos",
 ];
 
-fn default_days() -> u32 {
-    60
-}
+const DEFAULT_DAYS: u32 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
-    #[serde(default)]
     pub project_roots: Vec<PathBuf>,
-    #[serde(default = "default_days")]
     pub unused_app_days: u32,
-    #[serde(default)]
     pub permanent_delete: bool,
-    #[serde(default)]
     pub language: Option<Lang>,
+}
+
+/// On-disk shape: every key optional; missing keys fall back to the defaults.
+#[derive(Deserialize)]
+struct ConfigFile {
+    project_roots: Option<Vec<PathBuf>>,
+    unused_app_days: Option<u32>,
+    permanent_delete: Option<bool>,
+    language: Option<Lang>,
 }
 
 impl Config {
@@ -41,18 +44,27 @@ impl Config {
                 .map(|r| home.join(r))
                 .filter(|p| p.is_dir())
                 .collect(),
-            unused_app_days: default_days(),
+            unused_app_days: DEFAULT_DAYS,
             permanent_delete: false,
             language: None,
         }
     }
 
-    /// Missing or invalid files give the defaults.
+    /// Missing or invalid files give the defaults; missing keys are filled from them.
     pub fn load(path: &Path, home: &Path) -> Config {
-        std::fs::read_to_string(path)
+        let default = Config::default_for(home);
+        let Some(f) = std::fs::read_to_string(path)
             .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_else(|| Config::default_for(home))
+            .and_then(|s| toml::from_str::<ConfigFile>(&s).ok())
+        else {
+            return default;
+        };
+        Config {
+            project_roots: f.project_roots.unwrap_or(default.project_roots),
+            unused_app_days: f.unused_app_days.unwrap_or(default.unused_app_days),
+            permanent_delete: f.permanent_delete.unwrap_or(default.permanent_delete),
+            language: f.language.or(default.language),
+        }
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {

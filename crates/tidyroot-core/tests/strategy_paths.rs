@@ -214,3 +214,34 @@ fn config_save_load_roundtrip_and_fallback() {
         Config::default_for(home.path())
     );
 }
+
+#[test]
+fn partial_config_fills_defaults() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join("source")).unwrap();
+    let path = home.path().join("config.toml");
+    fs::write(&path, "unused_app_days = 30\n").unwrap();
+    let c = Config::load(&path, home.path());
+    assert_eq!(c.project_roots, vec![home.path().join("source")]);
+    assert_eq!(c.unused_app_days, 30);
+}
+
+#[test]
+fn explicit_empty_roots_kept() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join("source")).unwrap();
+    let path = home.path().join("config.toml");
+    fs::write(&path, "project_roots = []\n").unwrap();
+    assert!(Config::load(&path, home.path()).project_roots.is_empty());
+}
+
+#[test]
+fn duplicate_patterns_one_finding() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".gradle/caches");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("f"), vec![1u8; 8192]).unwrap();
+    let env = FakeEnv::new(home.path());
+    let found = scan(&rule("\"~/.gradle/caches\", \"~/.gradle/*\"", ""), &env);
+    assert_eq!(found.len(), 1);
+}
