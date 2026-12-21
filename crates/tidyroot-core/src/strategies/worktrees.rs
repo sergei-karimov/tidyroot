@@ -15,7 +15,8 @@ use std::time::{Duration, SystemTime};
 
 const MAX_DEPTH: usize = 4;
 const SKIP_DIRS: [&str; 3] = [".git", "node_modules", "target"];
-/// Ignored top-level entries that are plain build output: not worth listing as at-risk files.
+/// Directory names of plain build output: an ignored path with any such component
+/// is not worth listing as an at-risk file.
 const ARTIFACT_DIRS: [&str; 10] = [
     "target",
     "node_modules",
@@ -73,7 +74,7 @@ fn walk(dir: &Path, depth: usize, seen: &mut HashSet<PathBuf>, out: &mut Vec<Pat
     }
 }
 
-/// Runs `git -C dir args...`; a spawn error or non-zero exit is an error.
+/// Runs `git --no-optional-locks -C dir args...`; a spawn error or non-zero exit is an error.
 fn git(env: &dyn Env, dir: &Path, args: &[&str]) -> io::Result<String> {
     let (ok, stdout, stderr) = git_raw(env, dir, args)?;
     if ok {
@@ -91,7 +92,9 @@ fn git_raw(env: &dyn Env, dir: &Path, args: &[&str]) -> io::Result<(bool, String
     let dir = dir
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 path"))?;
-    let mut full = vec!["-C", dir];
+    // Every call here only reads; without optional locks `status` never takes
+    // `index.lock`, so a concurrent git operation (e.g. in an IDE) cannot fail.
+    let mut full = vec!["--no-optional-locks", "-C", dir];
     full.extend_from_slice(args);
     let out = env.run("git", &full, None)?;
     Ok((out.success, out.stdout, out.stderr))
@@ -178,10 +181,7 @@ pub fn worktree_status(env: &dyn Env, wt: &Path, repo: &Path) -> io::Result<Work
         .split('\0')
         .filter_map(|r| r.strip_prefix("!! "))
         .map(|p| p.strip_suffix('/').unwrap_or(p))
-        .filter(|p| {
-            let first = p.split('/').next().unwrap_or(p);
-            !ARTIFACT_DIRS.contains(&first)
-        })
+        .filter(|p| !p.split('/').any(|c| ARTIFACT_DIRS.contains(&c)))
         .map(str::to_string)
         .collect();
     // Display only: a failure here never affects safety.

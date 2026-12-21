@@ -8,7 +8,7 @@ use crate::protected::{is_deletable_app_bundle, is_protected};
 use crate::rules::Rule;
 use crate::strategies::{
     self,
-    worktrees::{block_for, worktree_status},
+    worktrees::{block_for, ignored_detail, worktree_status},
 };
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -215,6 +215,14 @@ pub(crate) fn revalidate_in(
                 Ok(status) => {
                     if let Some(b) = block_for(&status) {
                         return blocked(b);
+                    }
+                    // An ignored file the user was not shown would be lost unseen.
+                    if status
+                        .ignored_non_artifacts
+                        .iter()
+                        .any(|p| !f.detail.contains(&ignored_detail(p)))
+                    {
+                        return blocked(BlockReason::ChangedSinceScan);
                     }
                 }
                 // Cannot verify the worktree is safe: fail closed.

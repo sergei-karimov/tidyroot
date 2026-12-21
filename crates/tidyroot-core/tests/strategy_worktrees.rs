@@ -226,6 +226,55 @@ fn ignored_env_file_listed() {
 }
 
 #[test]
+fn nested_artifact_dirs_are_not_listed_as_ignored() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    fs::write(wt.join(".gitignore"), "bin/\nobj/\n.env\n").unwrap();
+    git(fx.h(), &wt, &["add", "."]);
+    git(fx.h(), &wt, &["commit", "-m", "ignore"]);
+    git(fx.h(), &wt, &["push"]);
+    for d in ["src/App/bin/Debug", "src/App/obj", "bin"] {
+        fs::create_dir_all(wt.join(d)).unwrap();
+        fs::write(wt.join(d).join("out.dll"), "x").unwrap();
+    }
+    fs::write(wt.join(".env"), "SECRET=1").unwrap();
+    let f = scan(&fx);
+    let ignored: Vec<&str> = f[0]
+        .detail
+        .iter()
+        .filter_map(|d| d.en.strip_prefix("Ignored by git: "))
+        .collect();
+    assert_eq!(ignored, [".env"], "{:?}", f[0].detail);
+}
+
+#[test]
+fn git_reads_take_no_optional_locks() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    fs::write(wt.join("dirty.txt"), "x").unwrap();
+    let env = FakeEnv::new(fx.h());
+    let (f, _) = run_scan(&fx, &env);
+    assert_eq!(f.len(), 1);
+    let git_runs: Vec<_> = env
+        .runs()
+        .into_iter()
+        .filter(|r| r.program == "git")
+        .collect();
+    assert!(
+        git_runs
+            .iter()
+            .any(|r| r.args.iter().any(|a| a == "status"))
+    );
+    for r in &git_runs {
+        assert_eq!(
+            r.args.first().map(String::as_str),
+            Some("--no-optional-locks"),
+            "{r:?}"
+        );
+    }
+}
+
+#[test]
 fn prunable_worktree_skipped() {
     let fx = setup();
     let wt = fx.pushed_worktree("wt");
@@ -281,7 +330,7 @@ fn failing_git_status_yields_notice_and_no_finding() {
     let wt_s = wt.display().to_string();
     let env = FakeEnv::new(fx.h()).with_command(
         "git",
-        &["-C", &wt_s, "status", "--porcelain"],
+        &["--no-optional-locks", "-C", &wt_s, "status", "--porcelain"],
         CmdOutput {
             success: false,
             stdout: String::new(),
@@ -309,7 +358,7 @@ fn unlistable_repo_notice_is_localized() {
     let repo = fx.repo.display().to_string();
     let env = FakeEnv::new(fx.h()).with_command(
         "git",
-        &["-C", &repo, "worktree", "list"],
+        &["--no-optional-locks", "-C", &repo, "worktree", "list"],
         CmdOutput {
             success: false,
             stdout: String::new(),
@@ -463,6 +512,7 @@ fn toplevel_mismatch_is_skipped_with_notice() {
     let env = FakeEnv::new(fx.h()).with_command(
         "git",
         &[
+            "--no-optional-locks",
             "-C",
             &wt.display().to_string(),
             "rev-parse",
@@ -517,10 +567,20 @@ fn unknown_branch_and_fetch_are_reported_as_unknown() {
     let wt = fx.pushed_worktree("wt");
     let w = wt.display().to_string();
     let env = FakeEnv::new(fx.h())
-        .with_command("git", &["-C", &w, "branch", "--show-current"], failing())
         .with_command(
             "git",
-            &["-C", &w, "rev-parse", "--git-common-dir"],
+            &["--no-optional-locks", "-C", &w, "branch", "--show-current"],
+            failing(),
+        )
+        .with_command(
+            "git",
+            &[
+                "--no-optional-locks",
+                "-C",
+                &w,
+                "rev-parse",
+                "--git-common-dir",
+            ],
             failing(),
         );
     let (f, n) = run_scan(&fx, &env);
