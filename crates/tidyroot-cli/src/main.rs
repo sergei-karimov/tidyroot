@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use text::{Text, category_name, is_yes, moved_to_trash, text};
 use tidyroot_core::catalog::Catalog;
 use tidyroot_core::i18n::{Lang, lang_from_apple_languages};
@@ -103,26 +103,46 @@ struct App {
     log_dir: PathBuf,
 }
 
+/// The macOS UI language, English when it cannot be read.
+fn system_lang(env: &dyn Env) -> Lang {
+    env.run("defaults", &["read", "-g", "AppleLanguages"], None)
+        .ok()
+        .filter(|o| o.success)
+        .map_or(Lang::En, |o| lang_from_apple_languages(&o.stdout))
+}
+
+/// True iff `home` is an absolute path to an existing directory: every path
+/// Tidyroot scans, protects or cleans is resolved against it.
+fn usable_home(home: &Path) -> bool {
+    !home.as_os_str().is_empty() && home.is_absolute() && home.is_dir()
+}
+
+/// Exit code when the CLI refuses to start.
+const EXIT_UNUSABLE_HOME: i32 = 2;
+
 impl App {
-    fn new(lang_flag: Option<Lang>) -> App {
+    /// `Err(exit code)` (message printed) when HOME is unusable.
+    fn new(lang_flag: Option<Lang>) -> Result<App, i32> {
         let env = SystemEnv::new();
         let home = env.home().to_path_buf();
+        if !usable_home(&home) {
+            let lang = lang_flag.unwrap_or_else(|| system_lang(&env));
+            eprintln!("{}", text(lang).unusable_home);
+            return Err(EXIT_UNUSABLE_HOME);
+        }
         let config_dir = home.join(".config/tidyroot");
         let config = Config::load(&config_dir.join("config.toml"), &home);
         let catalog = Catalog::load(&config_dir.join("rules.d"));
-        let lang = lang_flag.or(config.language).unwrap_or_else(|| {
-            env.run("defaults", &["read", "-g", "AppleLanguages"], None)
-                .ok()
-                .filter(|o| o.success)
-                .map_or(Lang::En, |o| lang_from_apple_languages(&o.stdout))
-        });
-        App {
+        let lang = lang_flag
+            .or(config.language)
+            .unwrap_or_else(|| system_lang(&env));
+        Ok(App {
             log_dir: home.join("Library/Logs/Tidyroot"),
             env,
             config,
             catalog,
             lang,
-        }
+        })
     }
 
     fn ctx(&self) -> ScanCtx<'_> {
@@ -151,16 +171,23 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<i32> {
+    let lang = match &cli.command {
+        Cmd::Scan { lang, .. } | Cmd::Clean { lang, .. } | Cmd::PurgeTrash { lang, .. } => *lang,
+    };
+    let app = match App::new(lang) {
+        Ok(app) => app,
+        Err(code) => return Ok(code),
+    };
     match cli.command {
-        Cmd::Scan { json, lang } => scan_cmd(&App::new(lang), json),
+        Cmd::Scan { json, .. } => scan_cmd(&app, json),
         Cmd::Clean {
             ids,
             defaults,
             yes,
             permanent,
-            lang,
-        } => clean_cmd(&App::new(lang), &ids, defaults, yes, permanent),
-        Cmd::PurgeTrash { yes, lang, .. } => purge_cmd(&App::new(lang), yes),
+            ..
+        } => clean_cmd(&app, &ids, defaults, yes, permanent),
+        Cmd::PurgeTrash { yes, .. } => purge_cmd(&app, yes),
     }
 }
 

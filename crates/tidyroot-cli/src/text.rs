@@ -27,6 +27,7 @@ pub struct Text {
     pub items: &'static str,
     pub purged: &'static str,
     pub purge_skipped: &'static str,
+    pub unusable_home: &'static str,
     /// Words accepted as "yes" besides `y`/`yes`.
     pub yes_words: &'static [&'static str],
 }
@@ -55,6 +56,7 @@ const EN: Text = Text {
     items: "items",
     purged: "Permanently deleted",
     purge_skipped: "Not removed (not in Trash any more or not the item Tidyroot moved)",
+    unusable_home: "HOME is not set or is not an absolute path to an existing folder; Tidyroot will not start.",
     yes_words: &[],
 };
 
@@ -82,6 +84,7 @@ const RU: Text = Text {
     items: "элементов",
     purged: "Удалено навсегда",
     purge_skipped: "Не удалено (больше не в Корзине или не тот элемент, который переместил Tidyroot)",
+    unusable_home: "Переменная HOME не задана или не является абсолютным путём к существующей папке; Tidyroot не запущен.",
     yes_words: &["д", "да"],
 };
 
@@ -109,6 +112,7 @@ const ET: Text = Text {
     items: "üksust",
     purged: "Jäädavalt kustutatud",
     purge_skipped: "Ei eemaldatud (pole enam prügikastis või pole see üksus, mille Tidyroot tõstis)",
+    unusable_home: "HOME pole määratud või pole absoluutne tee olemasolevasse kausta; Tidyroot ei käivitu.",
     yes_words: &["j", "jah"],
 };
 

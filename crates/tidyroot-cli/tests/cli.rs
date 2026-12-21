@@ -70,9 +70,18 @@ struct PurgeGuard<'a>(&'a Path);
 
 impl Drop for PurgeGuard<'_> {
     fn drop(&mut self) {
-        let _ = tidyroot(self.0)
+        match tidyroot(self.0)
             .args(["purge-trash", "--last", "--yes"])
-            .output();
+            .output()
+        {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => eprintln!(
+                "PurgeGuard: purge-trash failed in {}: {}",
+                self.0.display(),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(e) => eprintln!("PurgeGuard: cannot run purge-trash: {e}"),
+        }
     }
 }
 
@@ -312,7 +321,9 @@ struct Unlock(PathBuf);
 impl Drop for Unlock {
     fn drop(&mut self) {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        if let Err(e) = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)) {
+            eprintln!("could not restore permissions of {}: {e}", self.0.display());
+        }
     }
 }
 
@@ -354,4 +365,42 @@ paths = ["~/locked"]
     assert!(stdout.contains("No access"), "{stdout}");
     assert!(!stdout.contains("Delete?"), "{stdout}");
     assert!(caches.join("blob").exists());
+}
+
+/// Starts the binary with `HOME` set to `home` (`None`: unset), from a temp cwd,
+/// running only the read-only `scan`.
+fn scan_with_home(home: Option<&str>, lang: &str) -> std::process::Output {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut cmd = Command::cargo_bin("tidyroot").unwrap();
+    cmd.current_dir(cwd.path());
+    match home {
+        Some(h) => cmd.env("HOME", h),
+        None => cmd.env_remove("HOME"),
+    };
+    cmd.args(["scan", "--lang", lang]).output().unwrap()
+}
+
+#[test]
+fn refuses_to_start_without_a_usable_home() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let missing = tempfile::tempdir().unwrap().path().join("gone");
+    let cases = [
+        None,
+        Some(String::new()),
+        Some("relative/home".to_string()),
+        Some(missing.display().to_string()),
+        Some(file.path().display().to_string()),
+    ];
+    for home in &cases {
+        let out = scan_with_home(home.as_deref(), "en");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{home:?}: {out:?}");
+        assert!(stderr.contains("HOME"), "{home:?}: {stderr}");
+        assert!(stderr.contains("will not start"), "{home:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{home:?}: {out:?}");
+    }
+    let ru = scan_with_home(None, "ru");
+    assert!(String::from_utf8_lossy(&ru.stderr).contains("не запущен"));
+    let et = scan_with_home(None, "et");
+    assert!(String::from_utf8_lossy(&et.stderr).contains("ei käivitu"));
 }
