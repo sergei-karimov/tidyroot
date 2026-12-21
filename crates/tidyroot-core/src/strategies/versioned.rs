@@ -34,7 +34,11 @@ fn segments(v: &str) -> Vec<u64> {
     }
     v[..end]
         .split('.')
-        .map(|s| s.parse().unwrap_or(0))
+        .map(|s| match s.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => u64::MAX,
+            Err(_) => 0,
+        })
         .collect()
 }
 
@@ -51,6 +55,7 @@ fn newest(children: &[Child]) -> usize {
         .max_by(|&i, &j| {
             compare_versions(&children[i].version, &children[j].version)
                 .then(children[i].mtime.cmp(&children[j].mtime))
+                .then(children[i].name.cmp(&children[j].name))
         })
         .unwrap_or(0)
 }
@@ -155,7 +160,7 @@ fn scan_parent(
         }
         let kept = current
             .as_ref()
-            .and_then(|cur| children.iter().position(|c| &c.canonical == cur))
+            .and_then(|cur| children.iter().position(|c| cur.starts_with(&c.canonical)))
             .unwrap_or_else(|| newest(children));
         let kept_name = &children[kept].name;
         for (i, child) in children.iter().enumerate() {

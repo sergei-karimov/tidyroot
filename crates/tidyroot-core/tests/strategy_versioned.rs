@@ -239,3 +239,54 @@ fn compare_versions_cases() {
     assert_eq!(compare_versions("1.0.1", "1.0"), Greater);
     assert_eq!(compare_versions("abc", "def"), Equal);
 }
+
+#[test]
+fn current_points_inside_older_version() {
+    let home = tempfile::tempdir().unwrap();
+    let rel = codex(home.path());
+    std::os::unix::fs::symlink(
+        rel.join(A).join("bin"),
+        rel.parent().unwrap().join("current"),
+    )
+    .unwrap();
+    let env = FakeEnv::new(home.path());
+    let r = rule(
+        "~/.codex/packages/standalone/releases",
+        "current_symlink",
+        None,
+    );
+    assert_eq!(
+        ids(&scan(&r, &env)),
+        vec![format!("v:.codex/packages/standalone/releases/{B}")]
+    );
+}
+
+#[test]
+fn compare_versions_overflowing_segment_is_huge() {
+    use std::cmp::Ordering::*;
+    assert_eq!(
+        compare_versions("99999999999999999999999.0", "1.0"),
+        Greater
+    );
+}
+
+fn set_mtime(p: &Path, secs: u64) {
+    let f = fs::File::open(p).unwrap();
+    f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[test]
+fn equal_versions_newest_mtime_wins_then_name() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path().join("v");
+    mkver(&d, "a-1.0");
+    mkver(&d, "b-1.0");
+    let r = rule("~/v", "newest", Some(r"^[a-z]-(?P<version>[\d.]+)$"));
+    let env = FakeEnv::new(home.path());
+    set_mtime(&d.join("a-1.0"), 2000);
+    set_mtime(&d.join("b-1.0"), 1000);
+    assert_eq!(ids(&scan(&r, &env)), vec!["v:v/b-1.0".to_string()]);
+    set_mtime(&d.join("b-1.0"), 2000);
+    assert_eq!(ids(&scan(&r, &env)), vec!["v:v/a-1.0".to_string()]);
+}
