@@ -1,12 +1,13 @@
 //! Project artifacts strategy: build output dirs (`target`, `node_modules`, ...) next to project markers.
 
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
+use crate::paths::inside_without_symlinks;
 use crate::protected::is_protected;
 use crate::rules::{ArtifactSpec, Kind, Rule};
 use crate::size::allocated_size;
 use glob::Pattern;
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -30,8 +31,20 @@ pub fn owns_path(rule: &Rule, path: &Path, project_roots: &[PathBuf]) -> bool {
     else {
         return false;
     };
+    // As the walk: reached from a root without following symlinks, never
+    // through `node_modules` or `.git`, parent at most MAX_DEPTH levels deep.
+    let walked = |root: &PathBuf| {
+        let Ok(rel) = parent.strip_prefix(root) else {
+            return false;
+        };
+        rel.components().count() <= MAX_DEPTH
+            && !rel
+                .iter()
+                .any(|c| c == OsStr::new("node_modules") || c == OsStr::new(".git"))
+            && inside_without_symlinks(path, root)
+    };
     if path.components().any(|c| c == Component::ParentDir)
-        || !project_roots.iter().any(|r| parent.starts_with(r))
+        || !project_roots.iter().any(walked)
         || !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
     {
         return false;

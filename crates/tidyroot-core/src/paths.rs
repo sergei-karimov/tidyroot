@@ -43,3 +43,33 @@ pub(crate) fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
         }
     }
 }
+
+/// True iff `path` lies strictly inside `root` without following a symlink:
+/// no `..`, every component strictly between `root` and the final component is
+/// a real directory (checked with `symlink_metadata`), and the canonical parent
+/// of `path` lies under the canonical `root`. The final component is not
+/// inspected; callers decide whether it may be a symlink.
+pub(crate) fn inside_without_symlinks(path: &Path, root: &Path) -> bool {
+    use std::path::Component;
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let comps: Vec<Component> = rel.components().collect();
+    let Some((_, between)) = comps.split_last() else {
+        return false;
+    };
+    if comps.iter().any(|c| !matches!(c, Component::Normal(_))) {
+        return false;
+    }
+    let mut cur = root.to_path_buf();
+    for c in between {
+        cur.push(c);
+        if !std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+    }
+    match (path.parent().map(Path::canonicalize), root.canonicalize()) {
+        (Some(Ok(parent)), Ok(root)) => parent.starts_with(root),
+        _ => false,
+    }
+}

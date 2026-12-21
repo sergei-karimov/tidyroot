@@ -1,7 +1,7 @@
 //! Applications not opened for a long time, plus their leftovers.
 
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
-use crate::paths::expand;
+use crate::paths::{expand, inside_without_symlinks};
 use crate::protected::{is_deletable_app_bundle, is_protected};
 use crate::rules::{Kind, Risk, Rule};
 use crate::size::allocated_size;
@@ -29,11 +29,22 @@ pub fn owns_path(rule: &Rule, path: &Path, home: &Path, app_dirs: &[PathBuf]) ->
     apps.iter().any(|app| {
         let bundle = app_dirs.iter().any(|d| d.join(&app.bundle) == path)
             && is_deletable_app_bundle(path, app_dirs);
-        bundle
-            || app
-                .leftovers
+        // A leftover itself (as expanded, possibly a symlink), or a real
+        // (non-symlink) entry inside one reached without following symlinks.
+        let inside = || {
+            std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink())
+                && app.leftovers.iter().any(|pat| {
+                    expand(pat, home)
+                        .iter()
+                        .any(|q| inside_without_symlinks(path, q))
+                })
+        };
+        let leftover = || {
+            app.leftovers
                 .iter()
-                .any(|pat| expand(pat, home).iter().any(|q| path.starts_with(q)))
+                .any(|pat| expand(pat, home).iter().any(|q| q == path))
+        };
+        bundle || leftover() || inside()
     })
 }
 

@@ -1335,3 +1335,141 @@ fn purge_failure_is_journaled() {
     let text = fs::read_to_string(journal.path()).unwrap();
     assert!(text.contains(r#""event":"failed""#), "{text}");
 }
+
+#[test]
+fn unused_apps_leftover_symlink_traversal_is_rule_mismatch() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let apps = h.join("Applications");
+    let projects = h.join("projects");
+    blob(&projects.join("x"), 4096);
+    let leftover = h.join("Library/Foo");
+    blob(&leftover.join("cache"), 4096);
+    std::os::unix::fs::symlink(&projects, leftover.join("data")).unwrap();
+    std::os::unix::fs::symlink(projects.join("x"), leftover.join("link")).unwrap();
+    // Points back inside the leftover: only the component walk rejects it.
+    std::os::unix::fs::symlink(leftover.join("cache"), leftover.join("alias")).unwrap();
+    let cat = rules(&rule_toml(
+        "apps",
+        "",
+        r#"{ type = "unused_apps", apps = [{ name = "Foo", bundle = "Foo.app", leftovers = ["~/Library/Foo"] }] }"#,
+    ));
+    let env = env(h).with_applications_dir(&apps);
+    let cfg = Config::default_for(h);
+    let c = |path: &Path| check_path(&cat, "apps", &env, &cfg, path);
+    assert_eq!(c(&leftover.join("cache/data")), Ok(()));
+    assert_eq!(
+        c(&leftover.join("data/x")),
+        MISMATCH,
+        "through a symlinked dir"
+    );
+    assert_eq!(
+        c(&leftover.join("link")),
+        MISMATCH,
+        "symlink not produced by the scan"
+    );
+    assert_eq!(
+        c(&leftover.join("alias/data")),
+        MISMATCH,
+        "through a symlink inside the leftover"
+    );
+    let forged = leftover.join("data/x");
+    let r = run(
+        &[finding("apps:x", "apps", trash_action(&[&forged]), 1)],
+        &cat,
+        &env,
+        &cfg,
+        true,
+    );
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::RuleMismatch)]
+    );
+    assert!(projects.join("x/data").exists());
+}
+
+fn artifacts_fixture() -> (tempfile::TempDir, Catalog, Config) {
+    let home = tempfile::tempdir().unwrap();
+    let src = home.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    let cat = rules(&rule_toml(
+        "art",
+        "",
+        r#"{ type = "project_artifacts", artifacts = [{ dir = "target", markers = ["Cargo.toml"] }, { dir = "node_modules", markers = ["package.json"] }] }"#,
+    ));
+    let cfg = Config {
+        project_roots: vec![src],
+        unused_app_days: 60,
+        permanent_delete: false,
+        language: None,
+    };
+    (home, cat, cfg)
+}
+
+/// A project dir `p` with `marker` and an artifact dir `art` in it.
+fn project(p: &Path, marker: &str, art: &str) {
+    fs::create_dir_all(p).unwrap();
+    fs::write(p.join(marker), "").unwrap();
+    blob(&p.join(art), 4096);
+}
+
+#[test]
+fn artifacts_root_symlink_traversal_is_rule_mismatch() {
+    let (home, cat, cfg) = artifacts_fixture();
+    let h = home.path();
+    let elsewhere = h.join("elsewhere");
+    project(&elsewhere.join("p"), "Cargo.toml", "target");
+    std::os::unix::fs::symlink(&elsewhere, h.join("src/ext")).unwrap();
+    let env = env(h);
+    let forged = h.join("src/ext/p/target");
+    assert_eq!(check_path(&cat, "art", &env, &cfg, &forged), MISMATCH);
+    // A symlink pointing back inside the root: only the component walk rejects it.
+    project(&h.join("src/real/p"), "Cargo.toml", "target");
+    std::os::unix::fs::symlink(h.join("src/real"), h.join("src/alias")).unwrap();
+    assert_eq!(
+        check_path(&cat, "art", &env, &cfg, &h.join("src/alias/p/target")),
+        MISMATCH
+    );
+    assert_eq!(
+        check_path(&cat, "art", &env, &cfg, &h.join("src/real/p/target")),
+        Ok(())
+    );
+    let r = run(
+        &[finding("art:x", "art", trash_action(&[&forged]), 1)],
+        &cat,
+        &env,
+        &cfg,
+        true,
+    );
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::RuleMismatch)]
+    );
+    assert!(elsewhere.join("p/target/data").exists());
+}
+
+#[test]
+fn artifacts_scope_matches_scan_depth_and_node_modules() {
+    let (home, cat, cfg) = artifacts_fixture();
+    let h = home.path();
+    let src = h.join("src");
+    let env = env(h);
+    let c = |path: &Path| check_path(&cat, "art", &env, &cfg, path);
+    // The scan reports artifacts of dirs up to 8 levels below a root.
+    let deep8 = src.join("1/2/3/4/5/6/7/8");
+    let deep9 = src.join("1/2/3/4/5/6/7/8/9");
+    project(&deep8, "Cargo.toml", "target");
+    project(&deep9, "Cargo.toml", "target");
+    assert_eq!(c(&deep8.join("target")), Ok(()));
+    assert_eq!(c(&deep9.join("target")), MISMATCH, "deeper than the scan");
+    // The scan never descends into node_modules, but reports node_modules itself.
+    let p = src.join("p");
+    project(&p, "package.json", "node_modules");
+    project(&p.join("node_modules/q"), "Cargo.toml", "target");
+    assert_eq!(c(&p.join("node_modules")), Ok(()));
+    assert_eq!(
+        c(&p.join("node_modules/q/target")),
+        MISMATCH,
+        "inside node_modules"
+    );
+}
