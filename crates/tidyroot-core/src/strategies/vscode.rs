@@ -45,7 +45,12 @@ fn referenced(dir: &Path, home: &Path) -> Option<HashSet<String>> {
         Err(_) => return None,
     };
     for entry in entries {
-        let list = entry.ok()?.path().join("extensions.json");
+        let profile = entry.ok()?.path();
+        // Stray files (`.DS_Store`) are not profiles; symlinks are not followed.
+        if !std::fs::symlink_metadata(&profile).ok()?.is_dir() {
+            continue;
+        }
+        let list = profile.join("extensions.json");
         match std::fs::symlink_metadata(&list) {
             Ok(_) => all.extend(referenced_in(&list)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

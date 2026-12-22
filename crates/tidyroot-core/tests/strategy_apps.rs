@@ -155,6 +155,38 @@ fn unreadable_profile_list_blocks_rule() {
 }
 
 #[test]
+fn ds_store_in_profiles_does_not_block_rule() {
+    let (h, env) = vscode_setup(Some(MANIFEST), Some(r#"{"a-1.0":true}"#));
+    let profiles = h
+        .path()
+        .join("Library/Application Support/Code/User/profiles");
+    fs::create_dir_all(&profiles).unwrap();
+    fs::write(profiles.join(".DS_Store"), "x").unwrap();
+    let found = run(vscode::scan, &rule(VS), &env);
+    assert_eq!(lines(&found[0], Lang::En), ["a-1.0"]);
+}
+
+#[test]
+fn profile_dir_without_extensions_json_references_nothing() {
+    let (h, env) = vscode_setup(Some(MANIFEST), Some(r#"{"a-1.0":true}"#));
+    let p = h
+        .path()
+        .join("Library/Application Support/Code/User/profiles/empty");
+    fs::create_dir_all(&p).unwrap();
+    let found = run(vscode::scan, &rule(VS), &env);
+    assert_eq!(lines(&found[0], Lang::En), ["a-1.0"]);
+}
+
+#[test]
+fn unparsable_obsolete_blocks_rule_with_notice() {
+    let (_h, env) = vscode_setup(Some(MANIFEST), Some("not json"));
+    let (found, notices) = vscode_events(&env);
+    assert!(found.is_empty());
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].ru.is_some() && notices[0].et.is_some());
+}
+
+#[test]
 fn vscode_never_trashes_referenced_even_if_obsolete() {
     let (_h, env) = vscode_setup(Some(MANIFEST), Some(r#"{"b-1.0":true,"a-1.0":true}"#));
     let found = run(vscode::scan, &rule(VS), &env);
