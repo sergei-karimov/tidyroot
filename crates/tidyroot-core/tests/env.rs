@@ -100,11 +100,11 @@ fn fake_env_data() {
     e.add_process("/x/y");
     assert_eq!(e.processes().unwrap().len(), 2);
     assert_eq!(
-        e.app_last_used(Path::new("/Applications/A.app")),
+        e.raw_app_last_used(Path::new("/Applications/A.app")),
         LastUsed::At(t)
     );
     assert_eq!(
-        e.app_last_used(Path::new("/Applications/B.app")),
+        e.raw_app_last_used(Path::new("/Applications/B.app")),
         LastUsed::Never
     );
     assert_eq!(e.now(), t);

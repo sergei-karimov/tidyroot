@@ -247,10 +247,18 @@ fn spotlight_off_emits_notice_and_no_findings() {
     let n = &notices[0];
     assert_eq!(
         n.get(Lang::En),
-        "Spotlight could not say when apps were last used, so no app is offered"
+        "Spotlight could not say when apps were last used, so those apps are not offered"
     );
-    assert_ne!(n.get(Lang::Ru), n.get(Lang::En));
-    assert_ne!(n.get(Lang::Et), n.get(Lang::En));
+    assert_eq!(
+        n.get(Lang::Ru),
+        "Spotlight не смог сказать, когда приложения запускались в последний раз, \
+         поэтому эти приложения не предложены"
+    );
+    assert_eq!(
+        n.get(Lang::Et),
+        "Spotlight ei osanud öelda, millal rakendusi viimati kasutati, \
+         seega neid rakendusi ei pakuta"
+    );
 }
 
 #[test]
@@ -346,12 +354,39 @@ fn two_copies(
 
 const GOLAND_ID: &str = "com.jetbrains.goland";
 
-fn left_out_note(f: &Finding) -> bool {
+/// The detail line of a copy whose shared data is left out (another copy is live or unknown).
+fn left_out() -> [&'static str; 3] {
+    [
+        "Shared settings and caches are left out: another copy of this app is in use, \
+         or Spotlight cannot say when it was last used",
+        "Общие настройки и кэши не включены: другая копия этого приложения используется \
+         или Spotlight не знает, когда её запускали",
+        "Jagatud seaded ja vahemälud on välja jäetud: rakenduse teine koopia on kasutusel \
+         või Spotlight ei tea, millal seda viimati kasutati",
+    ]
+}
+
+/// The detail line of a copy whose shared data goes with another copy's finding.
+fn with_other() -> [&'static str; 3] {
+    [
+        "Shared settings and caches are offered with another copy of this app",
+        "Общие настройки и кэши предложены вместе с другой копией этого приложения",
+        "Jagatud seaded ja vahemälud on pakutud koos rakenduse teise koopiaga",
+    ]
+}
+
+/// True iff `f` has a detail line equal to `note` in en, ru and et.
+fn has_note(f: &Finding, note: [&str; 3]) -> bool {
     f.detail.iter().any(|d| {
-        d.get(Lang::En).contains("Shared settings")
-            && d.get(Lang::Ru) != d.get(Lang::En)
-            && d.get(Lang::Et) != d.get(Lang::En)
+        [Lang::En, Lang::Ru, Lang::Et]
+            .iter()
+            .zip(note)
+            .all(|(l, n)| d.get(*l) == n)
     })
+}
+
+fn left_out_note(f: &Finding) -> bool {
+    has_note(f, left_out())
 }
 
 #[test]
@@ -436,8 +471,58 @@ fn all_copies_unused_keep_shared_data() {
         }
     );
     assert_ne!(found[0].id, found[1].id);
-    assert!(!left_out_note(&found[0]));
+    assert_eq!(found[0].detail.len(), 1, "{:?}", found[0].detail);
+    assert!(has_note(&found[1], with_other()), "{:?}", found[1].detail);
+    assert!(!left_out_note(&found[1]));
     assert_eq!(revalidate_with(&found[0], &r, &env), Ok(()));
+    assert_eq!(revalidate_with(&found[1], &r, &env), Ok(()));
+}
+
+#[test]
+fn blocked_copy_does_not_carry_shared_data() {
+    use std::os::unix::fs::PermissionsExt;
+    let old = LastUsed::At(now() - DAY * 400);
+    let (home, dirs, env) = two_copies(old, old, [Some(GOLAND_ID), Some(GOLAND_ID)]);
+    let d0 = dirs[0].path();
+    fs::set_permissions(d0, fs::Permissions::from_mode(0o555)).unwrap();
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    fs::set_permissions(d0, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0].blocked, Some(BlockReason::NotWritable));
+    assert_eq!(
+        found[0].action,
+        Action::Trash {
+            paths: vec![d0.join("GoLand.app")]
+        }
+    );
+    assert!(has_note(&found[0], with_other()), "{:?}", found[0].detail);
+    assert_eq!(found[1].blocked, None);
+    assert_eq!(
+        found[1].action,
+        Action::Trash {
+            paths: vec![
+                dirs[1].path().join("GoLand.app"),
+                home.path().join("Library/Logs/JetBrains/GoLand2024")
+            ]
+        }
+    );
+    assert_eq!(found[1].detail.len(), 1, "{:?}", found[1].detail);
+}
+
+#[test]
+fn unknown_copy_that_is_not_offerable_emits_no_notice() {
+    let home = tempfile::tempdir().unwrap();
+    let apps = tempfile::tempdir().unwrap();
+    let real = tempfile::tempdir().unwrap();
+    let target = mkapp(real.path());
+    let link = apps.path().join("GoLand.app");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let env = app_env(home.path(), INDEXING_ON)
+        .with_applications_dir(apps.path())
+        .with_last_use(&link, LastUsed::Unknown);
+    let (found, notices) = run_events(&rule(APP_RULE), &env);
+    assert!(found.is_empty(), "{found:?}");
+    assert!(notices.is_empty(), "{notices:?}");
 }
 
 #[test]

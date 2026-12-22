@@ -73,7 +73,7 @@ impl FakeEnv {
         self.with_last_use(app, LastUsed::At(t))
     }
 
-    /// Sets what `app_last_used(app)` returns; unset apps give `Never` (`(null)`).
+    /// Sets what `raw_app_last_used(app)` returns; unset apps give `Never` (`(null)`).
     /// The first registered value wins.
     pub fn with_last_use(mut self, app: &Path, last: LastUsed) -> Self {
         self.last_used.push((app.to_path_buf(), last));
@@ -167,7 +167,7 @@ impl Env for FakeEnv {
         Ok(self.processes.lock().unwrap().clone())
     }
 
-    fn app_last_used(&self, app: &Path) -> LastUsed {
+    fn raw_app_last_used(&self, app: &Path) -> LastUsed {
         self.last_used
             .iter()
             .find(|(a, _)| a == app)

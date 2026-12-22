@@ -1425,8 +1425,8 @@ impl Env for AppearDuringCheck {
     fn processes(&self) -> io::Result<Vec<ProcessInfo>> {
         self.inner.processes()
     }
-    fn app_last_used(&self, app: &Path) -> LastUsed {
-        self.inner.app_last_used(app)
+    fn raw_app_last_used(&self, app: &Path) -> LastUsed {
+        self.inner.raw_app_last_used(app)
     }
     fn now(&self) -> SystemTime {
         self.inner.now()

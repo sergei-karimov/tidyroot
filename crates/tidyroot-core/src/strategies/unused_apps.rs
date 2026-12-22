@@ -95,6 +95,7 @@ enum Shared {
 struct Offer {
     paths: Vec<PathBuf>,
     shared: Shared,
+    blocked: Option<BlockReason>,
 }
 
 /// Every copy of every rule app, symlinked or not, in rule and dir order.
@@ -136,7 +137,25 @@ fn offers(
 ) -> Vec<Option<Offer>> {
     let offered: Vec<bool> = copies
         .iter()
-        .map(|c| is_unused(c.last_used) && is_deletable_app_bundle(&c.bundle, dirs))
+        .map(|c| offerable(c, &is_unused, dirs))
+        .collect();
+    let blocked: Vec<Option<BlockReason>> =
+        copies.iter().map(|c| not_writable(&c.bundle)).collect();
+    // Whether copy `i` may hold the shared data at all.
+    let safe: Vec<bool> = copies
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut others = copies.iter().enumerate().filter(|(j, _)| *j != i);
+            let same_name = |o: &AppCopy| o.app.bundle == c.app.bundle;
+            let same_group = |o: &AppCopy| c.id.is_some() && o.id == c.id;
+            match c.id {
+                Some(_) => others.all(|(_, o)| {
+                    (!same_group(o) || is_unused(o.last_used)) && !(same_name(o) && o.id.is_none())
+                }),
+                None => others.all(|(_, o)| !same_name(o)),
+            }
+        })
         .collect();
     copies
         .iter()
@@ -145,18 +164,26 @@ fn offers(
             if !offered[i] {
                 return None;
             }
-            let others = || copies.iter().enumerate().filter(move |(j, _)| *j != i);
-            let same_name = |o: &AppCopy| o.app.bundle == c.app.bundle;
-            let same_group = |o: &AppCopy| c.id.is_some() && o.id == c.id;
-            let safe = match c.id {
-                Some(_) => others().all(|(_, o)| {
-                    (!same_group(o) || is_unused(o.last_used)) && !(same_name(o) && o.id.is_none())
-                }),
-                None => others().all(|(_, o)| !same_name(o)),
-            };
-            let shared = if !safe {
+            // Offered copies of the same app in the same group. The first unblocked
+            // one holds the shared data (the first one, if all are blocked), so the
+            // data never rides on a blocked finding while an unblocked one exists.
+            let peers: Vec<usize> = (0..copies.len())
+                .filter(|&j| {
+                    j == i
+                        || (offered[j]
+                            && c.id.is_some()
+                            && copies[j].id == c.id
+                            && copies[j].app.bundle == c.app.bundle)
+                })
+                .collect();
+            let holder = peers
+                .iter()
+                .copied()
+                .find(|&j| blocked[j].is_none())
+                .unwrap_or(peers[0]);
+            let shared = if !safe[i] {
                 Shared::LeftOut
-            } else if others().any(|(j, o)| j < i && offered[j] && same_group(o) && same_name(o)) {
+            } else if holder != i {
                 Shared::WithOther
             } else {
                 Shared::Own
@@ -174,9 +201,26 @@ fn offers(
             // Drop paths lying inside another selected path: sized and trashed once.
             let all = paths.clone();
             paths.retain(|p| !all.iter().any(|q| q != p && p.starts_with(q)));
-            Some(Offer { paths, shared })
+            Some(Offer {
+                paths,
+                shared,
+                blocked: blocked[i].clone(),
+            })
         })
         .collect()
+}
+
+/// Offered when unused and deletable, before the shared-data split.
+fn offerable(c: &AppCopy, is_unused: impl Fn(LastUsed) -> bool, dirs: &[PathBuf]) -> bool {
+    is_unused(c.last_used) && is_deletable_app_bundle(&c.bundle, dirs)
+}
+
+/// `NotWritable` if the bundle or its parent dir cannot be written.
+fn not_writable(bundle: &Path) -> Option<BlockReason> {
+    bundle
+        .parent()
+        .is_some_and(|d| !writable(d) || !writable(bundle))
+        .then_some(BlockReason::NotWritable)
 }
 
 /// Unused: last used longer than `limit` before `now`, or never. Unknown is not unused.
@@ -226,7 +270,12 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         unused_since(ctx.env.now(), limit(ctx)),
     );
     for (c, offer) in copies.iter().zip(offers) {
-        let Some(Offer { paths, shared }) = offer else {
+        let Some(Offer {
+            paths,
+            shared,
+            blocked,
+        }) = offer
+        else {
             continue;
         };
         let (mut bytes, mut partial) = (0, false);
@@ -235,11 +284,6 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             bytes += s.bytes;
             partial |= s.partial;
         }
-        let blocked = c
-            .bundle
-            .parent()
-            .is_some_and(|d| !writable(d) || !writable(&c.bundle))
-            .then_some(BlockReason::NotWritable);
         let last_used = match c.last_used {
             LastUsed::At(t) => Some(t),
             LastUsed::Never | LastUsed::Unknown => None,
@@ -270,16 +314,20 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             last_modified: last_used,
         }));
     }
-    if copies.iter().any(|c| c.last_used == LastUsed::Unknown) {
+    // Only copies that would have been offered had their last use been known.
+    if copies
+        .iter()
+        .any(|c| c.last_used == LastUsed::Unknown && is_deletable_app_bundle(&c.bundle, &dirs))
+    {
         out(ScanEvent::Notice {
             rule_id: rule.id.clone(),
             category: rule.category,
             message: Localized::new(
-                "Spotlight could not say when apps were last used, so no app is offered",
+                "Spotlight could not say when apps were last used, so those apps are not offered",
                 "Spotlight не смог сказать, когда приложения запускались в последний раз, \
-                 поэтому ни одно приложение не предложено",
+                 поэтому эти приложения не предложены",
                 "Spotlight ei osanud öelda, millal rakendusi viimati kasutati, \
-                 seega ühtegi rakendust ei pakuta",
+                 seega neid rakendusi ei pakuta",
             ),
         });
     }

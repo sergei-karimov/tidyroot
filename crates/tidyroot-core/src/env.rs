@@ -24,7 +24,9 @@ pub struct ProcessInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastUsed {
     At(SystemTime),
-    /// Spotlight indexes the app's volume and has no use recorded.
+    /// No use recorded. From [`Spotlight::last_used`] this means the volume is
+    /// indexed; a raw [`Env::raw_app_last_used`] value says only that `mdls`
+    /// returned `(null)`.
     Never,
     /// Spotlight could not answer: a failed call, unparsable output, or no indexing.
     Unknown,
@@ -44,10 +46,10 @@ pub trait Env: Send + Sync {
     ) -> io::Result<CmdOutput>;
     /// Errors when the process list cannot be enumerated; callers must fail closed.
     fn processes(&self) -> io::Result<Vec<ProcessInfo>>;
-    /// Spotlight's `kMDItemLastUsedDate` for `app`. `Never` means Spotlight returned
-    /// `(null)`; that only means "never used" when the app's volume is indexed,
-    /// which [`Spotlight::last_used`] checks. Callers use that, not this.
-    fn app_last_used(&self, app: &Path) -> LastUsed;
+    /// Raw `kMDItemLastUsedDate` of `app`: `Never` for `(null)`, even when the
+    /// volume is not indexed. Never decide on this value: always go through
+    /// [`Spotlight::last_used`], which turns an unindexed `Never` into `Unknown`.
+    fn raw_app_last_used(&self, app: &Path) -> LastUsed;
     fn now(&self) -> SystemTime;
     fn applications_dirs(&self) -> Vec<PathBuf>;
 }
@@ -175,7 +177,7 @@ impl Env for SystemEnv {
         Ok(procs)
     }
 
-    fn app_last_used(&self, app: &Path) -> LastUsed {
+    fn raw_app_last_used(&self, app: &Path) -> LastUsed {
         let mut cmd = Command::new(MDLS);
         cmd.args(["-raw", "-name", "kMDItemLastUsedDate"]).arg(app);
         match run_command(cmd) {
@@ -228,7 +230,7 @@ impl<'a> Spotlight<'a> {
 
     /// `Never` only if Spotlight indexes the app's volume; otherwise `Unknown`.
     pub fn last_used(&mut self, app: &Path) -> LastUsed {
-        match self.env.app_last_used(app) {
+        match self.env.raw_app_last_used(app) {
             LastUsed::Never if volume_of(app).is_some_and(|v| self.indexed(v)) => LastUsed::Never,
             LastUsed::Never => LastUsed::Unknown,
             other => other,
