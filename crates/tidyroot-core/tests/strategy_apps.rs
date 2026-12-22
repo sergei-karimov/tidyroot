@@ -838,3 +838,160 @@ fn unwritable_bundle_dir_is_blocked() {
     fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(found[0].blocked, Some(BlockReason::NotWritable));
 }
+
+// ---------- other bundles of the same app (renamed, in a subfolder, running) ----------
+
+/// Creates a bundle `rel` (e.g. `GoLand EAP.app`, `JetBrains/GoLand.app`) under `dir`.
+fn mkbundle(dir: &Path, rel: &str) -> PathBuf {
+    let app = dir.join(rel);
+    fs::create_dir_all(app.join("Contents")).unwrap();
+    fs::write(app.join("Contents/Info.plist"), "x").unwrap();
+    app
+}
+
+const OLD_DAYS: u32 = 400;
+
+/// An old `GoLand.app` (id GOLAND_ID) in one applications dir, plus the shared log.
+fn old_goland() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, FakeEnv) {
+    let home = tempfile::tempdir().unwrap();
+    let apps = tempfile::tempdir().unwrap();
+    let log = home.path().join("Library/Logs/JetBrains/GoLand2024");
+    fs::create_dir_all(&log).unwrap();
+    fs::write(log.join("idea.log"), vec![1u8; 64 * 1024]).unwrap();
+    let app = mkapp(apps.path());
+    let env = with_bundle_id(
+        app_env(home.path(), INDEXING_ON)
+            .with_applications_dir(apps.path())
+            .with_last_used(&app, now() - DAY * OLD_DAYS),
+        &app,
+        GOLAND_ID,
+    );
+    (home, apps, app, env)
+}
+
+fn only_bundle(f: &Finding, app: &Path) -> bool {
+    f.action
+        == Action::Trash {
+            paths: vec![app.to_path_buf()],
+        }
+}
+
+fn with_shared(f: &Finding, home: &Path, app: &Path) -> bool {
+    f.action
+        == Action::Trash {
+            paths: vec![
+                app.to_path_buf(),
+                home.join("Library/Logs/JetBrains/GoLand2024"),
+            ],
+        }
+}
+
+#[test]
+fn renamed_live_copy_keeps_shared_data() {
+    // Live, or unknown last use: the old copy must not take the shared data.
+    for last in [LastUsed::At(now() - DAY), LastUsed::Unknown] {
+        let (_h, apps, app, env) = old_goland();
+        let eap = mkbundle(apps.path(), "GoLand EAP.app");
+        let env = with_bundle_id(env.with_last_use(&eap, last), &eap, GOLAND_ID);
+        let (found, _) = run_events(&rule(APP_RULE), &env);
+        assert_eq!(found.len(), 1, "{last:?}: {found:?}");
+        assert!(only_bundle(&found[0], &app), "{last:?}: {found:?}");
+        assert!(left_out_note(&found[0]), "{:?}", found[0].detail);
+    }
+    // Its id unreadable, but its name starts with the app's: cannot be told apart.
+    let (_h, apps, app, env) = old_goland();
+    let eap = mkbundle(apps.path(), "GoLand EAP.app");
+    let env = env.with_last_use(&eap, LastUsed::At(now() - DAY * OLD_DAYS));
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    assert!(only_bundle(&found[0], &app), "{found:?}");
+}
+
+#[test]
+fn renamed_unused_copy_and_unrelated_live_app_keep_shared_data_with_old_copy() {
+    let (home, apps, app, env) = old_goland();
+    let eap = mkbundle(apps.path(), "GoLand EAP.app");
+    let other = mkbundle(apps.path(), "Other.app");
+    let env = with_bundle_id(
+        env.with_last_used(&eap, now() - DAY * OLD_DAYS),
+        &eap,
+        GOLAND_ID,
+    );
+    let env = with_bundle_id(env.with_last_used(&other, now() - DAY), &other, "x.other");
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(with_shared(&found[0], home.path(), &app), "{found:?}");
+}
+
+#[test]
+fn live_copy_in_subfolder_keeps_shared_data() {
+    let (_h, apps, app, env) = old_goland();
+    let sub = mkbundle(apps.path(), "JetBrains/GoLand.app");
+    let env = with_bundle_id(env.with_last_used(&sub, now() - DAY), &sub, GOLAND_ID);
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(only_bundle(&found[0], &app), "{found:?}");
+    assert!(left_out_note(&found[0]));
+}
+
+#[test]
+fn symlinked_subfolder_is_not_followed() {
+    let (home, apps, app, env) = old_goland();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let hidden = mkbundle(elsewhere.path(), "GoLand.app");
+    std::os::unix::fs::symlink(elsewhere.path(), apps.path().join("Linked")).unwrap();
+    let linked = apps.path().join("Linked/GoLand.app");
+    let env = with_bundle_id(env.with_last_used(&linked, now() - DAY), &linked, GOLAND_ID);
+    let env = with_bundle_id(env.with_last_used(&hidden, now() - DAY), &hidden, GOLAND_ID);
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    assert!(with_shared(&found[0], home.path(), &app), "{found:?}");
+    let plist_reads: Vec<_> = env
+        .runs()
+        .into_iter()
+        .filter(|r| r.program == PLUTIL && r.args.iter().any(|a| a.contains("Linked")))
+        .collect();
+    assert!(plist_reads.is_empty(), "{plist_reads:?}");
+}
+
+#[test]
+fn running_copy_elsewhere_keeps_shared_data() {
+    let (_h, _apps, app, env) = old_goland();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let nightly = mkbundle(elsewhere.path(), "Toolbox/GoLand Nightly.app");
+    let env = with_bundle_id(env, &nightly, GOLAND_ID)
+        .with_process(nightly.join("Contents/MacOS/goland"));
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(only_bundle(&found[0], &app), "{found:?}");
+    assert!(left_out_note(&found[0]));
+}
+
+#[test]
+fn revalidate_drops_shared_data_when_renamed_copy_became_live() {
+    let (home, apps, app, env) = old_goland();
+    let eap = mkbundle(apps.path(), "GoLand EAP.app");
+    let scan_env = with_bundle_id(
+        env.with_last_used(&eap, now() - DAY * OLD_DAYS),
+        &eap,
+        GOLAND_ID,
+    );
+    let r = rule(APP_RULE);
+    let (found, _) = run_events(&r, &scan_env);
+    assert!(with_shared(&found[0], home.path(), &app), "{found:?}");
+    assert_eq!(revalidate_with(&found[0], &r, &scan_env), Ok(()));
+    let live = with_bundle_id(
+        with_bundle_id(
+            app_env(home.path(), INDEXING_ON)
+                .with_applications_dir(apps.path())
+                .with_last_used(&app, now() - DAY * OLD_DAYS)
+                .with_last_used(&eap, now() - DAY),
+            &app,
+            GOLAND_ID,
+        ),
+        &eap,
+        GOLAND_ID,
+    );
+    assert_eq!(
+        revalidate_with(&found[0], &r, &live),
+        Err(SkipReason::Blocked(BlockReason::ChangedSinceScan))
+    );
+}

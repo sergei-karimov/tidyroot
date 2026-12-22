@@ -8,6 +8,7 @@ use crate::protected::{is_deletable_app_bundle, is_protected};
 use crate::rules::{AppSpec, Kind, Risk, Rule};
 use crate::size::allocated_size;
 use crate::strategies::worktrees::format_date;
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -98,25 +99,152 @@ struct Offer {
     blocked: Option<BlockReason>,
 }
 
+/// System state read for one scan (or one revalidation): bundle ids, last
+/// uses, installed bundles and running apps, each read at most once.
+struct Survey<'a> {
+    env: &'a dyn Env,
+    dirs: Vec<PathBuf>,
+    spotlight: Spotlight<'a>,
+    ids: HashMap<PathBuf, Option<String>>,
+    installed: Option<Vec<PathBuf>>,
+    /// Bundles that running processes execute from; `Err` if processes cannot be listed.
+    running: Option<Result<Vec<PathBuf>, ()>>,
+}
+
+impl<'a> Survey<'a> {
+    fn new(env: &'a dyn Env) -> Self {
+        Survey {
+            env,
+            dirs: env.applications_dirs(),
+            spotlight: Spotlight::new(env),
+            ids: HashMap::new(),
+            installed: None,
+            running: None,
+        }
+    }
+
+    fn bundle_id(&mut self, bundle: &Path) -> Option<String> {
+        let env = self.env;
+        self.ids
+            .entry(bundle.to_path_buf())
+            .or_insert_with(|| bundle_id(env, bundle))
+            .clone()
+    }
+
+    /// Every `.app` directly in an applications dir or in one of its
+    /// subfolders (one level; symlinked folders are not entered).
+    fn installed(&mut self) -> Vec<PathBuf> {
+        let dirs = &self.dirs;
+        self.installed
+            .get_or_insert_with(|| {
+                let mut found = Vec::new();
+                for dir in dirs {
+                    for entry in read_dir_sorted(dir) {
+                        if is_bundle_name(&entry) {
+                            found.push(entry);
+                        } else if std::fs::symlink_metadata(&entry).is_ok_and(|m| m.is_dir()) {
+                            found.extend(
+                                read_dir_sorted(&entry)
+                                    .into_iter()
+                                    .filter(|p| is_bundle_name(p)),
+                            );
+                        }
+                    }
+                }
+                found
+            })
+            .clone()
+    }
+
+    fn running(&mut self) -> Result<Vec<PathBuf>, ()> {
+        let env = self.env;
+        self.running
+            .get_or_insert_with(|| {
+                let procs = env.processes().map_err(|_| ())?;
+                let mut apps: Vec<PathBuf> = procs.iter().filter_map(|p| app_of(&p.exe)).collect();
+                apps.sort();
+                apps.dedup();
+                Ok(apps)
+            })
+            .clone()
+    }
+
+    /// True if a bundle other than the rule's copies may be the same app as `c`
+    /// and is live: used within the threshold, of unknown last use, running,
+    /// or impossible to tell apart (an unreadable id under a matching name).
+    /// Such a bundle may be using the shared data, so `c` must not take it.
+    fn other_bundle_is_live(
+        &mut self,
+        c: &AppCopy,
+        copies: &[AppCopy],
+        is_unused: &impl Fn(LastUsed) -> bool,
+    ) -> bool {
+        let stem = c.app.bundle.trim_end_matches(".app").to_lowercase();
+        let name_matches = |p: &Path| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_lowercase().starts_with(&stem))
+        };
+        // Same app, or cannot be told apart from it.
+        let same_app = |survey: &mut Self, p: &Path| match (&c.id, survey.bundle_id(p)) {
+            (Some(a), Some(b)) => *a == b,
+            _ => name_matches(p),
+        };
+        let Ok(running) = self.running() else {
+            return true;
+        };
+        if running.iter().any(|p| *p == c.bundle || same_app(self, p)) {
+            return true;
+        }
+        for p in self.installed() {
+            if copies.iter().any(|o| o.bundle == p) || !same_app(self, &p) {
+                continue;
+            }
+            // A readable id equal to ours: decided by its last use.
+            let known_same = c.id.is_some() && self.bundle_id(&p) == c.id;
+            if !known_same || !is_unused(self.spotlight.last_used(&p)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Entries of `dir`, sorted; empty if it cannot be read.
+fn read_dir_sorted(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+fn is_bundle_name(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e == "app")
+}
+
+/// The outermost `.app` bundle an executable lies in.
+fn app_of(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .filter(|a| is_bundle_name(a))
+        .last()
+        .map(Path::to_path_buf)
+}
+
 /// Every copy of every rule app, symlinked or not, in rule and dir order.
-fn find_copies<'a>(
-    apps: &'a [AppSpec],
-    env: &dyn Env,
-    dirs: &[PathBuf],
-    spotlight: &mut Spotlight,
-) -> Vec<AppCopy<'a>> {
+fn find_copies<'a>(apps: &'a [AppSpec], survey: &mut Survey) -> Vec<AppCopy<'a>> {
     let mut copies = Vec::new();
     for app in apps {
         let mut first_of_name = true;
-        for dir in dirs {
+        for dir in survey.dirs.clone() {
             let bundle = dir.join(&app.bundle);
             if std::fs::symlink_metadata(&bundle).is_err() {
                 continue;
             }
             copies.push(AppCopy {
                 app,
-                last_used: spotlight.last_used(&bundle),
-                id: bundle_id(env, &bundle),
+                last_used: survey.spotlight.last_used(&bundle),
+                id: survey.bundle_id(&bundle),
                 bundle,
                 first_of_name,
             });
@@ -128,13 +256,17 @@ fn find_copies<'a>(
 
 /// The offer for each copy (`None`: not offered). Copies sharing a bundle id
 /// are one group; a copy whose id cannot be read is its own group, and keeps
-/// the shared data only if no other copy has the same bundle name.
+/// the shared data only if no other copy has the same bundle name. A copy also
+/// leaves the shared data out if a bundle outside the rule's copies may be the
+/// same app and is live ([`Survey::other_bundle_is_live`]).
 fn offers(
     copies: &[AppCopy],
     home: &Path,
-    dirs: &[PathBuf],
+    survey: &mut Survey,
     is_unused: impl Fn(LastUsed) -> bool,
 ) -> Vec<Option<Offer>> {
+    let dirs = survey.dirs.clone();
+    let dirs = &dirs;
     let offered: Vec<bool> = copies
         .iter()
         .map(|c| offerable(c, &is_unused, dirs))
@@ -155,6 +287,14 @@ fn offers(
                 }),
                 None => others.all(|(_, o)| !same_name(o)),
             }
+        })
+        .collect();
+    // Only copies that could hold the shared data look further: it costs reads.
+    let safe: Vec<bool> = copies
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            safe[i] && !(offered[i] && survey.other_bundle_is_live(c, copies, &is_unused))
         })
         .collect();
     copies
@@ -260,13 +400,13 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         return;
     };
     let home = ctx.env.home();
-    let dirs = ctx.env.applications_dirs();
-    let mut spotlight = Spotlight::new(ctx.env);
-    let copies = find_copies(apps, ctx.env, &dirs, &mut spotlight);
+    let mut survey = Survey::new(ctx.env);
+    let dirs = survey.dirs.clone();
+    let copies = find_copies(apps, &mut survey);
     let offers = offers(
         &copies,
         home,
-        &dirs,
+        &mut survey,
         unused_since(ctx.env.now(), limit(ctx)),
     );
     for (c, offer) in copies.iter().zip(offers) {
@@ -357,12 +497,12 @@ pub fn revalidate(
     let [bundle] = bundles[..] else {
         return Some(BlockReason::ChangedSinceScan);
     };
-    let mut spotlight = Spotlight::new(ctx.env);
-    let copies = find_copies(apps, ctx.env, &dirs, &mut spotlight);
+    let mut survey = Survey::new(ctx.env);
+    let copies = find_copies(apps, &mut survey);
     let offers = offers(
         &copies,
         ctx.env.home(),
-        &dirs,
+        &mut survey,
         unused_since(ctx.env.now(), limit(ctx)),
     );
     let Some(i) = copies.iter().position(|c| &c.bundle == bundle) else {
