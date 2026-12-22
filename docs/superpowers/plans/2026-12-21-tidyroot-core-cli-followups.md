@@ -58,3 +58,19 @@ Deferred minor items from the per-task and final reviews of the 13-finding fix p
   - `remote_host_notice` lives in `docker.rs` but Ollama uses it too.
 - The docker context is inspected even when `DOCKER_HOST=unix://…`, so a remote context is skipped even though commands would go to the local socket (conservative).
 - `Config::load` expands `~`, so `save` writes absolute roots.
+
+## After review round 2 (2026-12-23)
+
+- `mdfind`, `mdls` and `mdutil` run without a timeout, so a stuck `mds` would hang the scan. When feat/app's `Env` timeouts are merged, route these calls through the read timeout.
+- `bundle_indexed` compares the path exactly. If an applications dir is spelled in a non-canonical way, every `(null)` app becomes Unknown: safe, but those findings disappear without any message.
+- Filter drivers from the user's global config (git-lfs) are trusted and may run on stat-dirty files in repos the user did not write. git-lfs also reads `.lfsconfig`.
+- `CLEARED` does not include `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_EXEC_PATH` or `GIT_ATTR_SOURCE`. These come from the user's own environment, not from repo content.
+- Git-crypt and local LFS repos, and any repo with a filter or partial-clone setting outside the global config, are never offered.
+- The nested walk has no limit on the number of repos it checks, and each nested repo costs about 10 git calls.
+- Results are deduplicated per rule, not across the whole scan.
+- A real `^` in a path blocks deletion in that folder.
+- Tests:
+  - the worktree-level `seen` dedupe has no test of its own;
+  - the case-sensitivity test falls back to a nested-root check on APFS;
+  - the lazy-fetch test exercises the config refusal, so the env-var defence is covered only by the hardened-args check.
+- When merging into feat/app, its artifacts `git --literal-pathspecs ls-files` call must go through `git::run_git`.
