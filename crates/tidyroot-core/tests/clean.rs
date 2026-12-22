@@ -1,3 +1,6 @@
+mod common;
+
+use common::{HARDENED, assert_all_git_hardened};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -64,53 +67,12 @@ fn out(success: bool, stdout: &str, stderr: &str) -> CmdOutput {
 
 const LSOF: &str = "/usr/sbin/lsof";
 
-/// Config overrides every git call made by core must carry.
-const HARDENED: [&str; 11] = [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.untrackedCache=false",
-    "-c",
-    "diff.external=",
-    "-c",
-    "core.pager=cat",
-    "--no-pager",
-];
-
 /// Registers `o` for core's hardened `git -C dir <sub...>`.
 fn with_git(env: FakeEnv, dir: &str, sub: &[&str], o: CmdOutput) -> FakeEnv {
     let mut args = vec!["-C", dir];
     args.extend(HARDENED);
     args.extend(sub);
     env.with_command("git", &args, o)
-}
-
-/// Asserts that every recorded git run carries the hardened config and env.
-fn assert_all_git_hardened(env: &FakeEnv) {
-    let runs: Vec<_> = env
-        .runs()
-        .into_iter()
-        .filter(|r| r.program == "git")
-        .collect();
-    assert!(!runs.is_empty());
-    for r in &runs {
-        assert!(
-            r.args.windows(HARDENED.len()).any(|w| w == HARDENED),
-            "{r:?}"
-        );
-        for kv in [
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("GIT_TERMINAL_PROMPT", "0"),
-            ("GIT_OPTIONAL_LOCKS", "0"),
-        ] {
-            assert!(
-                r.env.iter().any(|(k, v)| (k.as_str(), v.as_str()) == kv),
-                "{r:?}"
-            );
-        }
-    }
 }
 
 /// A FakeEnv whose `lsof` reports no files under the test paths.
@@ -1630,10 +1592,20 @@ impl Env for AppearDuringCheck {
         cwd: Option<&Path>,
         envs: &[(&str, &str)],
     ) -> io::Result<CmdOutput> {
+        self.run_clean_env(program, args, cwd, envs, &[])
+    }
+    fn run_clean_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        envs: &[(&str, &str)],
+        remove: &[&str],
+    ) -> io::Result<CmdOutput> {
         if program == LSOF {
             blob(&self.appear, 4096);
         }
-        self.inner.run_env(program, args, cwd, envs)
+        self.inner.run_clean_env(program, args, cwd, envs, remove)
     }
     fn processes(&self) -> io::Result<Vec<ProcessInfo>> {
         self.inner.processes()

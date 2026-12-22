@@ -1,3 +1,6 @@
+mod common;
+
+use common::{HARDENED, assert_all_git_hardened};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -599,53 +602,12 @@ fn unknown_branch_and_fetch_are_reported_as_unknown() {
     assert!(has(&f[0], Lang::Et, "Viimane git fetch: teadmata"));
 }
 
-/// Config overrides every git call made by core must carry.
-const HARDENED: [&str; 11] = [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.untrackedCache=false",
-    "-c",
-    "diff.external=",
-    "-c",
-    "core.pager=cat",
-    "--no-pager",
-];
-
 /// The args core passes for a read-only `git <sub...>` in `dir`.
 fn read<'a>(dir: &'a str, sub: &[&'a str]) -> Vec<&'a str> {
     let mut v = vec!["--no-optional-locks", "-C", dir];
     v.extend(HARDENED);
     v.extend(sub);
     v
-}
-
-/// Asserts that every recorded git run carries the hardened config and env.
-fn assert_all_git_hardened(env: &FakeEnv) {
-    let runs: Vec<_> = env
-        .runs()
-        .into_iter()
-        .filter(|r| r.program == "git")
-        .collect();
-    assert!(!runs.is_empty());
-    for r in &runs {
-        assert!(
-            r.args.windows(HARDENED.len()).any(|w| w == HARDENED),
-            "{r:?}"
-        );
-        for kv in [
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("GIT_TERMINAL_PROMPT", "0"),
-            ("GIT_OPTIONAL_LOCKS", "0"),
-        ] {
-            assert!(
-                r.env.iter().any(|(k, v)| (k.as_str(), v.as_str()) == kv),
-                "{r:?}"
-            );
-        }
-    }
 }
 
 /// A pushed worktree `wt` whose `node_modules/` is ignored, holding a clean
@@ -775,4 +737,55 @@ fn user_global_filter_driver_is_trusted() {
     let f = scan(&fx);
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].blocked, None);
+}
+
+#[test]
+fn inherited_git_variables_have_no_effect() {
+    let fx = setup();
+    fx.pushed_worktree("wt");
+    // Inherited from the user's shell, e.g. a git hook or an IDE terminal.
+    let elsewhere = fx.h().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let env = FakeEnv::new(fx.h())
+        .with_var("GIT_DIR", elsewhere.to_str().unwrap())
+        .with_var("GIT_CONFIG_COUNT", "2")
+        .with_var("GIT_CONFIG_KEY_0", "status.showUntrackedFiles")
+        .with_var("GIT_CONFIG_VALUE_0", "no")
+        .with_var("GIT_CONFIG_KEY_1", "core.fsmonitor")
+        .with_var("GIT_CONFIG_VALUE_1", "true");
+    let (f, n) = run_scan(&fx, &env);
+    assert!(n.is_empty(), "{n:?}");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].blocked, None);
+    assert_all_git_hardened(&env);
+    for r in env.runs() {
+        for name in [
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_1",
+            "GIT_CONFIG_VALUE_1",
+        ] {
+            assert!(r.removed.iter().any(|x| x == name), "{name}: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn failed_config_read_skips_worktree() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    let w = wt.display().to_string();
+    // A killed git: no output, no message.
+    let env = FakeEnv::new(fx.h()).with_command(
+        "git",
+        &read(&w, &["config"]),
+        CmdOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+    );
+    let (f, n) = run_scan(&fx, &env);
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(n.len(), 1, "{n:?}");
 }

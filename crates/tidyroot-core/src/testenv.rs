@@ -8,12 +8,14 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-/// One `run`/`run_env` call seen by a [`FakeEnv`], in call order.
+/// One `run`/`run_env`/`run_clean_env` call seen by a [`FakeEnv`], in call order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedRun {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Inherited variables the call unset.
+    pub removed: Vec<String>,
 }
 
 pub struct FakeEnv {
@@ -122,6 +124,7 @@ impl FakeEnv {
 
     /// Sets environment variable `name` as `var` reports it; unset names give `None`.
     /// The first registered value wins: a later `with_var` for the same name is ignored.
+    /// A passthrough git inherits it, unless the call removes it.
     pub fn with_var(mut self, name: &str, value: &str) -> Self {
         self.vars.push((name.to_string(), value.to_string()));
         self
@@ -228,13 +231,25 @@ impl Env for FakeEnv {
         self.run_env(program, args, cwd, &[])
     }
 
-    /// Records `envs`; canned results ignore them, and a passthrough git gets them set.
     fn run_env(
         &self,
         program: &str,
         args: &[&str],
         cwd: Option<&Path>,
         envs: &[(&str, &str)],
+    ) -> io::Result<CmdOutput> {
+        self.run_clean_env(program, args, cwd, envs, &[])
+    }
+
+    /// Records `envs` and `remove`; canned results ignore them. A passthrough
+    /// git inherits the `with_var` variables minus `remove`, then gets `envs` set.
+    fn run_clean_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        envs: &[(&str, &str)],
+        remove: &[&str],
     ) -> io::Result<CmdOutput> {
         self.runs.lock().unwrap().push(RecordedRun {
             program: program.to_string(),
@@ -243,6 +258,7 @@ impl Env for FakeEnv {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            removed: remove.iter().map(|r| r.to_string()).collect(),
         });
         if let Some((_, _, out)) = self.commands.iter().find(|(p, prefix, _)| {
             p == program
@@ -261,7 +277,12 @@ impl Env for FakeEnv {
         }
         if program == "git" {
             let mut cmd = Command::new("git");
+            let inherited = self
+                .vars
+                .iter()
+                .filter(|(k, _)| !remove.contains(&k.as_str()));
             cmd.args(args)
+                .envs(inherited.map(|(k, v)| (k, v)))
                 .env("GIT_CONFIG_GLOBAL", self.home.join(".gitconfig"))
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .envs(envs.iter().copied());

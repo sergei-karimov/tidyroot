@@ -4,7 +4,7 @@
 use crate::config::normalize_roots;
 use crate::env::Env;
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
-use crate::git::{GIT_ENV, safe_git_args};
+use crate::git::{run_git, safe_git_args};
 use crate::i18n::{Lang, Localized, never, unknown};
 use crate::protected::is_protected;
 use crate::rules::{Kind, Risk, Rule};
@@ -100,7 +100,7 @@ fn git_raw(env: &dyn Env, dir: &Path, args: &[&str]) -> io::Result<(bool, String
     // `index.lock`, so a concurrent git operation (e.g. in an IDE) cannot fail.
     let mut full = vec!["--no-optional-locks"];
     full.extend(safe_git_args(dir, args));
-    let out = env.run_env("git", &full, None, &GIT_ENV)?;
+    let out = run_git(env, &full, None, &[])?;
     Ok((out.success, out.stdout, out.stderr))
 }
 
@@ -131,28 +131,22 @@ fn unsafe_state(msg: String) -> io::Error {
 /// any file whose stat data changed, and a driver's name is arbitrary, so it
 /// cannot be switched off by a `-c` override. Reading config runs nothing.
 fn check_filters(env: &dyn Env, wt: &Path) -> io::Result<()> {
-    let (ok, out, stderr) = git_raw(
-        env,
-        wt,
-        &[
-            "config",
-            "--show-scope",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\.",
-        ],
-    )?;
-    // Exit 1 with no output: no filter driver is configured.
-    if !ok && !(out.is_empty() && stderr.trim().is_empty()) {
-        return Err(io::Error::other(format!(
-            "git config failed: {}",
-            stderr.trim()
-        )));
+    // Exits 0 whether or not filters exist: any failure refuses (fail closed).
+    let out = git(env, wt, &["config", "--show-scope", "--list", "-z"])?;
+    // NUL-terminated `scope`, `key[\nvalue]` pairs.
+    let fields: Vec<&str> = out.split_terminator('\0').collect();
+    if !fields.len().is_multiple_of(2) {
+        return Err(unsafe_state(
+            "unexpected git config output; not inspected".to_string(),
+        ));
     }
-    match out.lines().find(|l| !l.starts_with("global\t")) {
-        Some(l) => Err(unsafe_state(format!(
-            "the repository defines a git filter driver ({}); not inspected",
-            l.split_once('\t').map_or(l, |(_, name)| name)
+    let foreign = fields.chunks(2).find_map(|p| {
+        let key = p[1].split('\n').next().unwrap_or(p[1]);
+        (key.starts_with("filter.") && p[0] != "global").then_some(key)
+    });
+    match foreign {
+        Some(key) => Err(unsafe_state(format!(
+            "the repository defines a git filter driver ({key}); not inspected"
         ))),
         None => Ok(()),
     }

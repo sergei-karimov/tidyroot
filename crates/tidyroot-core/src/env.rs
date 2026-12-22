@@ -44,6 +44,15 @@ pub trait Env: Send + Sync {
         cwd: Option<&Path>,
         envs: &[(&str, &str)],
     ) -> io::Result<CmdOutput>;
+    /// Like [`Env::run_env`], with the inherited variables `remove` unset first.
+    fn run_clean_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        envs: &[(&str, &str)],
+        remove: &[&str],
+    ) -> io::Result<CmdOutput>;
     /// Errors when the process list cannot be enumerated; callers must fail closed.
     fn processes(&self) -> io::Result<Vec<ProcessInfo>>;
     /// Raw `kMDItemLastUsedDate` of `app`: `Never` for `(null)`, even when the
@@ -133,9 +142,23 @@ impl Env for SystemEnv {
         cwd: Option<&Path>,
         envs: &[(&str, &str)],
     ) -> io::Result<CmdOutput> {
+        self.run_clean_env(program, args, cwd, envs, &[])
+    }
+
+    fn run_clean_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        envs: &[(&str, &str)],
+        remove: &[&str],
+    ) -> io::Result<CmdOutput> {
         let path: OsString = std::env::join_paths(Self::search_dirs())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let mut cmd = Command::new(program);
+        for name in remove {
+            cmd.env_remove(name);
+        }
         cmd.args(args).env("PATH", &path).envs(envs.iter().copied());
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);

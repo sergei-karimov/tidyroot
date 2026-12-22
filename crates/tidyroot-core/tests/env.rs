@@ -191,3 +191,18 @@ fn system_env_sets_command_variables() {
         out.stdout
     );
 }
+
+#[test]
+fn system_env_removes_inherited_variables() {
+    let env = SystemEnv::new();
+    let out = env
+        .run_clean_env("/usr/bin/env", &[], None, &[("A_VAR", "1")], &["HOME"])
+        .unwrap();
+    assert!(out.success);
+    assert!(
+        !out.stdout.lines().any(|l| l.starts_with("HOME=")),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.lines().any(|l| l == "A_VAR=1"), "{}", out.stdout);
+}

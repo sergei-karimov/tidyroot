@@ -4,7 +4,7 @@
 use crate::catalog::Catalog;
 use crate::env::CmdOutput;
 use crate::finding::{Action, Finding, ScanCtx};
-use crate::git::{GIT_ENV, safe_git_args};
+use crate::git::{git_env, run_git, safe_git_args};
 use crate::i18n::{Lang, Localized};
 use crate::journal::{Journal, JournalEvent, TrashedItem};
 use crate::safety::{LiveState, SkipReason, existing_paths, revalidate_in};
@@ -151,14 +151,37 @@ impl Run<'_> {
         args: &[&str],
         envs: &[(&str, &str)],
     ) -> Result<CmdOutput, String> {
-        let out = ctx
-            .env
-            .run_env(program, args, None, envs)
-            .unwrap_or_else(|e| CmdOutput {
-                success: false,
-                stdout: String::new(),
-                stderr: e.to_string(),
-            });
+        let out = ctx.env.run_env(program, args, None, envs);
+        self.finish(f, program, args, envs, out)
+    }
+
+    /// Runs git through [`run_git`] (hardened; `args` from [`safe_git_args`])
+    /// with `extra_env` also set, and journals it like [`Run::command`].
+    fn git(
+        &mut self,
+        f: &Finding,
+        ctx: &ScanCtx,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<CmdOutput, String> {
+        let out = run_git(ctx.env, args, None, extra_env);
+        self.finish(f, "git", args, &git_env(extra_env), out)
+    }
+
+    /// Journals a finished command; `Ok` (with its output) only on a successful exit.
+    fn finish(
+        &mut self,
+        f: &Finding,
+        program: &str,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        out: io::Result<CmdOutput>,
+    ) -> Result<CmdOutput, String> {
+        let out = out.unwrap_or_else(|e| CmdOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: e.to_string(),
+        });
         let (success, stderr) = (out.success, out.stderr.clone());
         self.log(
             &f.id,
@@ -204,8 +227,8 @@ fn worktree_admin_name(wt: &Path) -> Option<String> {
     (gitdir.parent()?.file_name()? == "worktrees").then(|| name.to_string())
 }
 
-/// [`GIT_ENV`] plus locale-independent git messages, so the dry-run output can be parsed.
-const GIT_ENV_C_LOCALE: [(&str, &str); 4] = [GIT_ENV[0], GIT_ENV[1], GIT_ENV[2], ("LC_ALL", "C")];
+/// Locale-independent git messages, so the dry-run output can be parsed.
+const GIT_C_LOCALE: [(&str, &str); 1] = [("LC_ALL", "C")];
 
 /// After the worktree was trashed, runs `git worktree prune` only if its
 /// dry run lists this worktree's admin entry `admin` and nothing else. A dry
@@ -217,12 +240,11 @@ fn prune_own_entry(run: &mut Run, f: &Finding, ctx: &ScanCtx, repo: &str, admin:
         run.notice(f, prune_left_notice(PruneLeft::UnknownEntry));
         return;
     };
-    let dry = match run.command(
+    let dry = match run.git(
         f,
         ctx,
-        "git",
         &safe_git_args(repo, &["worktree", "prune", "--dry-run", "--verbose"]),
-        &GIT_ENV_C_LOCALE,
+        &GIT_C_LOCALE,
     ) {
         Ok(out) => out,
         Err(_) => return run.notice(f, prune_left_notice(PruneLeft::DryRunFailed)),
@@ -242,13 +264,7 @@ fn prune_own_entry(run: &mut Run, f: &Finding, ctx: &ScanCtx, repo: &str, admin:
         run.notice(f, prune_left_notice(PruneLeft::OthersWouldGo));
         return;
     }
-    if let Err(e) = run.command(
-        f,
-        ctx,
-        "git",
-        &safe_git_args(repo, &["worktree", "prune"]),
-        &GIT_ENV,
-    ) {
+    if let Err(e) = run.git(f, ctx, &safe_git_args(repo, &["worktree", "prune"]), &[]) {
         run.fail(f, e);
     }
 }
