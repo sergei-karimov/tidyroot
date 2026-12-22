@@ -1591,6 +1591,8 @@ fn vscode_scope() {
     let ext = h.join(".vscode/extensions");
     blob(&ext.join("used-1.0"), 4096);
     blob(&ext.join("old-0.9"), 4096);
+    blob(&ext.join("unlisted-0.1"), 4096);
+    fs::write(ext.join(".obsolete"), r#"{"old-0.9":true}"#).unwrap();
     fs::write(
         ext.join("extensions.json"),
         r#"[{"relativeLocation":"used-1.0"}]"#,
@@ -1606,6 +1608,7 @@ fn vscode_scope() {
     let c = |path: &Path| check_path(&cat, "vsc", &env, &cfg, path);
     assert_eq!(c(&ext.join("old-0.9")), Ok(()));
     assert_eq!(c(&ext.join("used-1.0")), MISMATCH, "referenced");
+    assert_eq!(c(&ext.join("unlisted-0.1")), MISMATCH, "not obsolete");
     assert_eq!(c(&ext.join("old-0.9/data")), MISMATCH, "not a direct child");
 }
 

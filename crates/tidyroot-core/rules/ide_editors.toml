@@ -33,7 +33,7 @@ id = "vscode-old-extensions"
 category = "ide_editors"
 risk = "green"
 title = { en = "Old VS Code extension versions", ru = "Старые версии расширений VS Code", et = "VS Code'i laienduste vanad versioonid" }
-description = { en = "Extension versions that VS Code has marked as obsolete after an update (listed in .obsolete). The current versions are not touched.", ru = "Версии расширений, которые VS Code пометил устаревшими после обновления (перечислены в .obsolete). Актуальные версии не затрагиваются.", et = "Laienduste versioonid, mille VS Code on pärast uuendust aegunuks märkinud (loetletud failis .obsolete). Praeguseid versioone ei puudutata." }
+description = { en = "Extension versions that VS Code has marked as obsolete after an update (listed in .obsolete) and that no profile uses. The current versions are not touched.", ru = "Версии расширений, которые VS Code пометил устаревшими после обновления (перечислены в .obsolete) и которые не использует ни один профиль. Актуальные версии не затрагиваются.", et = "Laienduste versioonid, mille VS Code on pärast uuendust aegunuks märkinud (loetletud failis .obsolete) ja mida ükski profiil ei kasuta. Praeguseid versioone ei puudutata." }
 after_delete = { en = "Nothing visible changes: VS Code no longer uses these versions. Close VS Code first.", ru = "Ничего заметного не меняется: VS Code эти версии больше не использует. Сначала закройте VS Code.", et = "Midagi märgatavat ei muutu: VS Code neid versioone enam ei kasuta. Sulge kõigepealt VS Code." }
 detect = { paths = ["~/.vscode"] }
 running_apps = ["Visual Studio Code"]

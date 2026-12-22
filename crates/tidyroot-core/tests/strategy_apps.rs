@@ -90,11 +90,68 @@ fn vscode_stale_versions_listed_in_obsolete_and_unreferenced() {
     );
 }
 
+/// Findings and notices of one vscode scan.
+fn vscode_events(env: &FakeEnv) -> (Vec<Finding>, Vec<tidyroot_core::i18n::Localized>) {
+    let config = Config::default_for(tidyroot_core::Env::home(env));
+    let ctx = ScanCtx {
+        env,
+        config: &config,
+    };
+    let (mut found, mut notices) = (Vec::new(), Vec::new());
+    vscode::scan(&rule(VS), &ctx, &mut |e| match e {
+        ScanEvent::Finding(f) => found.push(f),
+        ScanEvent::Notice { message, .. } => notices.push(message),
+    });
+    (found, notices)
+}
+
+fn profile_list(home: &std::path::Path, name: &str, json: &str) {
+    let p = home
+        .join("Library/Application Support/Code/User/profiles")
+        .join(name);
+    fs::create_dir_all(&p).unwrap();
+    fs::write(p.join("extensions.json"), json).unwrap();
+}
+
 #[test]
-fn vscode_unreferenced_dir_is_stale_without_obsolete_file() {
+fn unlisted_unreferenced_dir_is_not_offered() {
+    // a-1.0 and b-1.0 are unreferenced by the manifest but not in .obsolete.
     let (_h, env) = vscode_setup(Some(r#"[{"relativeLocation":"a-2.0"}]"#), None);
+    assert!(run(vscode::scan, &rule(VS), &env).is_empty());
+    let (_h, env) = vscode_setup(Some(MANIFEST), Some(r#"{"a-1.0":false}"#));
+    assert!(
+        run(vscode::scan, &rule(VS), &env).is_empty(),
+        "false is not obsolete"
+    );
+}
+
+#[test]
+fn obsolete_dir_is_offered() {
+    let (_h, env) = vscode_setup(Some(MANIFEST), Some(r#"{"a-1.0":true}"#));
     let found = run(vscode::scan, &rule(VS), &env);
-    assert_eq!(lines(&found[0], Lang::En), ["a-1.0", "b-1.0"]);
+    assert_eq!(lines(&found[0], Lang::En), ["a-1.0"]);
+}
+
+#[test]
+fn obsolete_dir_used_by_other_profile_is_not_offered() {
+    let (h, env) = vscode_setup(Some(MANIFEST), Some(r#"{"a-1.0":true}"#));
+    profile_list(h.path(), "p1", r#"[{"relativeLocation":"a-1.0"}]"#);
+    assert!(run(vscode::scan, &rule(VS), &env).is_empty());
+    // Revalidate path: the candidate is no longer owned.
+    let ext = h.path().join(".vscode/extensions");
+    assert!(!vscode::owns_path(&rule(VS), &ext.join("a-1.0"), h.path()));
+}
+
+#[test]
+fn unreadable_profile_list_blocks_rule() {
+    let (h, env) = vscode_setup(Some(MANIFEST), Some(r#"{"a-1.0":true}"#));
+    profile_list(h.path(), "p1", "not json");
+    let (found, notices) = vscode_events(&env);
+    assert!(found.is_empty());
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].ru.is_some() && notices[0].et.is_some());
+    let ext = h.path().join(".vscode/extensions");
+    assert!(!vscode::owns_path(&rule(VS), &ext.join("a-1.0"), h.path()));
 }
 
 #[test]
@@ -118,7 +175,10 @@ fn vscode_invalid_manifest_no_finding() {
 
 #[test]
 fn vscode_ignores_symlinks_and_dot_entries() {
-    let (home, env) = vscode_setup(Some(MANIFEST), None);
+    let (home, env) = vscode_setup(
+        Some(MANIFEST),
+        Some(r#"{"a-1.0":true,".hidden-1.0":true,"link-1.0":true}"#),
+    );
     let ext = home.path().join(".vscode/extensions");
     mkext(&ext, ".hidden-1.0");
     std::os::unix::fs::symlink(ext.join("a-2.0"), ext.join("link-1.0")).unwrap();
@@ -632,7 +692,7 @@ fn vscode_location_only_manifest_keeps_referenced() {
         Some(
             r#"[{"location":{"path":"/x/.vscode/extensions/a-2.0"}},{"relativeLocation":"b-1.0"}]"#,
         ),
-        None,
+        Some(r#"{"a-1.0":true,"a-2.0":true}"#),
     );
     let found = run(vscode::scan, &rule(VS), &env);
     assert_eq!(lines(&found[0], Lang::En), ["a-1.0"]);
