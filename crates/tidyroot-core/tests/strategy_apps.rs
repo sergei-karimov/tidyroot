@@ -995,3 +995,52 @@ fn revalidate_drops_shared_data_when_renamed_copy_became_live() {
         Err(SkipReason::Blocked(BlockReason::ChangedSinceScan))
     );
 }
+
+#[test]
+fn live_eap_copy_with_other_id_keeps_shared_data() {
+    // EAP builds have their own id but share the versioned support folders.
+    let (_h, apps, app, env) = old_goland();
+    let eap = mkbundle(apps.path(), "goland eap.app");
+    let env = with_bundle_id(
+        env.with_last_used(&eap, now() - DAY),
+        &eap,
+        "com.jetbrains.goland-EAP",
+    );
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(only_bundle(&found[0], &app), "{found:?}");
+    assert!(left_out_note(&found[0]));
+}
+
+#[test]
+fn unreadable_process_list_keeps_shared_data() {
+    let (_h, _apps, app, env) = old_goland();
+    let (found, _) = run_events(&rule(APP_RULE), &env.with_process_error());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(only_bundle(&found[0], &app), "{found:?}");
+    assert!(left_out_note(&found[0]));
+}
+
+#[test]
+fn own_id_unreadable_and_name_matched_live_bundle_keeps_shared_data() {
+    let home = tempfile::tempdir().unwrap();
+    let apps = tempfile::tempdir().unwrap();
+    let log = home.path().join("Library/Logs/JetBrains/GoLand2024");
+    fs::create_dir_all(&log).unwrap();
+    fs::write(log.join("idea.log"), vec![1u8; 64 * 1024]).unwrap();
+    // No id registered for the old copy: plutil fails for it.
+    let app = mkapp(apps.path());
+    let eap = mkbundle(apps.path(), "GoLand EAP.app");
+    let env = with_bundle_id(
+        app_env(home.path(), INDEXING_ON)
+            .with_applications_dir(apps.path())
+            .with_last_used(&app, now() - DAY * OLD_DAYS)
+            .with_last_used(&eap, now() - DAY),
+        &eap,
+        GOLAND_ID,
+    );
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(only_bundle(&found[0], &app), "{found:?}");
+    assert!(left_out_note(&found[0]));
+}

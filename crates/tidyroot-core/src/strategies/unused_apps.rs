@@ -170,9 +170,12 @@ impl<'a> Survey<'a> {
     }
 
     /// True if a bundle other than the rule's copies may be the same app as `c`
-    /// and is live: used within the threshold, of unknown last use, running,
-    /// or impossible to tell apart (an unreadable id under a matching name).
-    /// Such a bundle may be using the shared data, so `c` must not take it.
+    /// and may be live. Such a bundle may be using the shared data, so `c` must
+    /// not take it. A bundle counts as the same app if its id equals `c`'s or
+    /// its file name starts with the rule bundle's stem (case-insensitive),
+    /// even under another id: JetBrains EAP builds have their own id but share
+    /// the versioned support folders. A same-id bundle is judged by its last
+    /// use; a name-only match, or a running one, always counts as live.
     fn other_bundle_is_live(
         &mut self,
         c: &AppCopy,
@@ -185,11 +188,8 @@ impl<'a> Survey<'a> {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.to_lowercase().starts_with(&stem))
         };
-        // Same app, or cannot be told apart from it.
-        let same_app = |survey: &mut Self, p: &Path| match (&c.id, survey.bundle_id(p)) {
-            (Some(a), Some(b)) => *a == b,
-            _ => name_matches(p),
-        };
+        let same_id = |survey: &mut Self, p: &Path| c.id.is_some() && survey.bundle_id(p) == c.id;
+        let same_app = |survey: &mut Self, p: &Path| name_matches(p) || same_id(survey, p);
         let Ok(running) = self.running() else {
             return true;
         };
@@ -200,9 +200,8 @@ impl<'a> Survey<'a> {
             if copies.iter().any(|o| o.bundle == p) || !same_app(self, &p) {
                 continue;
             }
-            // A readable id equal to ours: decided by its last use.
-            let known_same = c.id.is_some() && self.bundle_id(&p) == c.id;
-            if !known_same || !is_unused(self.spotlight.last_used(&p)) {
+            // Only a readable id equal to ours is decided by its last use.
+            if !same_id(self, &p) || !is_unused(self.spotlight.last_used(&p)) {
                 return true;
             }
         }
