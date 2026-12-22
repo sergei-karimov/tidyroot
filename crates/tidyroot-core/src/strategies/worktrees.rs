@@ -4,6 +4,7 @@
 use crate::config::normalize_roots;
 use crate::env::Env;
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
+use crate::git::{GIT_ENV, safe_git_args};
 use crate::i18n::{Lang, Localized, never, unknown};
 use crate::protected::is_protected;
 use crate::rules::{Kind, Risk, Rule};
@@ -76,7 +77,8 @@ fn walk(dir: &Path, depth: usize, seen: &mut HashSet<PathBuf>, out: &mut Vec<Pat
     }
 }
 
-/// Runs `git --no-optional-locks -C dir args...`; a spawn error or non-zero exit is an error.
+/// Runs `git --no-optional-locks -C dir <hardened> args...` (see [`crate::git`]);
+/// a spawn error or non-zero exit is an error.
 fn git(env: &dyn Env, dir: &Path, args: &[&str]) -> io::Result<String> {
     let (ok, stdout, stderr) = git_raw(env, dir, args)?;
     if ok {
@@ -96,9 +98,9 @@ fn git_raw(env: &dyn Env, dir: &Path, args: &[&str]) -> io::Result<(bool, String
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 path"))?;
     // Every call here only reads; without optional locks `status` never takes
     // `index.lock`, so a concurrent git operation (e.g. in an IDE) cannot fail.
-    let mut full = vec!["--no-optional-locks", "-C", dir];
-    full.extend_from_slice(args);
-    let out = env.run("git", &full, None)?;
+    let mut full = vec!["--no-optional-locks"];
+    full.extend(safe_git_args(dir, args));
+    let out = env.run_env("git", &full, None, &GIT_ENV)?;
     Ok((out.success, out.stdout, out.stderr))
 }
 
@@ -123,8 +125,42 @@ fn unsafe_state(msg: String) -> io::Error {
     io::Error::other(msg)
 }
 
+/// Refuses a repository that defines a git filter driver anywhere but in the
+/// user's own global config (its `.git/config`, a file that one includes, a
+/// per-worktree config or the environment). `status` runs the clean filter of
+/// any file whose stat data changed, and a driver's name is arbitrary, so it
+/// cannot be switched off by a `-c` override. Reading config runs nothing.
+fn check_filters(env: &dyn Env, wt: &Path) -> io::Result<()> {
+    let (ok, out, stderr) = git_raw(
+        env,
+        wt,
+        &[
+            "config",
+            "--show-scope",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\.",
+        ],
+    )?;
+    // Exit 1 with no output: no filter driver is configured.
+    if !ok && !(out.is_empty() && stderr.trim().is_empty()) {
+        return Err(io::Error::other(format!(
+            "git config failed: {}",
+            stderr.trim()
+        )));
+    }
+    match out.lines().find(|l| !l.starts_with("global\t")) {
+        Some(l) => Err(unsafe_state(format!(
+            "the repository defines a git filter driver ({}); not inspected",
+            l.split_once('\t').map_or(l, |(_, name)| name)
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Refuses worktrees whose state this tool does not inspect.
 fn check_inspectable(env: &dyn Env, wt: &Path) -> io::Result<()> {
+    check_filters(env, wt)?;
     let top = git(env, wt, &["rev-parse", "--show-toplevel"])?;
     let top = PathBuf::from(top.trim_end_matches('\n'));
     match (top.canonicalize(), wt.canonicalize()) {

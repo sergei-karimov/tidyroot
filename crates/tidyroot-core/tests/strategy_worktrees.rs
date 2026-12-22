@@ -352,7 +352,7 @@ fn failing_git_status_yields_notice_and_no_finding() {
     let wt_s = wt.display().to_string();
     let env = FakeEnv::new(fx.h()).with_command(
         "git",
-        &["--no-optional-locks", "-C", &wt_s, "status", "--porcelain"],
+        &read(&wt_s, &["status", "--porcelain"]),
         CmdOutput {
             success: false,
             stdout: String::new(),
@@ -380,7 +380,7 @@ fn unlistable_repo_notice_is_localized() {
     let repo = fx.repo.display().to_string();
     let env = FakeEnv::new(fx.h()).with_command(
         "git",
-        &["--no-optional-locks", "-C", &repo, "worktree", "list"],
+        &read(&repo, &["worktree", "list"]),
         CmdOutput {
             success: false,
             stdout: String::new(),
@@ -533,13 +533,7 @@ fn toplevel_mismatch_is_skipped_with_notice() {
     let wt = fx.pushed_worktree("wt");
     let env = FakeEnv::new(fx.h()).with_command(
         "git",
-        &[
-            "--no-optional-locks",
-            "-C",
-            &wt.display().to_string(),
-            "rev-parse",
-            "--show-toplevel",
-        ],
+        &read(&wt.display().to_string(), &["rev-parse", "--show-toplevel"]),
         CmdOutput {
             success: true,
             stdout: "/somewhere/else\n".into(),
@@ -589,20 +583,10 @@ fn unknown_branch_and_fetch_are_reported_as_unknown() {
     let wt = fx.pushed_worktree("wt");
     let w = wt.display().to_string();
     let env = FakeEnv::new(fx.h())
+        .with_command("git", &read(&w, &["branch", "--show-current"]), failing())
         .with_command(
             "git",
-            &["--no-optional-locks", "-C", &w, "branch", "--show-current"],
-            failing(),
-        )
-        .with_command(
-            "git",
-            &[
-                "--no-optional-locks",
-                "-C",
-                &w,
-                "rev-parse",
-                "--git-common-dir",
-            ],
+            &read(&w, &["rev-parse", "--git-common-dir"]),
             failing(),
         );
     let (f, n) = run_scan(&fx, &env);
@@ -613,4 +597,182 @@ fn unknown_branch_and_fetch_are_reported_as_unknown() {
     assert!(has(&f[0], Lang::Ru, "Последний git fetch: неизвестно"));
     assert!(has(&f[0], Lang::Et, "Haru: teadmata"));
     assert!(has(&f[0], Lang::Et, "Viimane git fetch: teadmata"));
+}
+
+/// Config overrides every git call made by core must carry.
+const HARDENED: [&str; 11] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.pager=cat",
+    "--no-pager",
+];
+
+/// The args core passes for a read-only `git <sub...>` in `dir`.
+fn read<'a>(dir: &'a str, sub: &[&'a str]) -> Vec<&'a str> {
+    let mut v = vec!["--no-optional-locks", "-C", dir];
+    v.extend(HARDENED);
+    v.extend(sub);
+    v
+}
+
+/// Asserts that every recorded git run carries the hardened config and env.
+fn assert_all_git_hardened(env: &FakeEnv) {
+    let runs: Vec<_> = env
+        .runs()
+        .into_iter()
+        .filter(|r| r.program == "git")
+        .collect();
+    assert!(!runs.is_empty());
+    for r in &runs {
+        assert!(
+            r.args.windows(HARDENED.len()).any(|w| w == HARDENED),
+            "{r:?}"
+        );
+        for kv in [
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_OPTIONAL_LOCKS", "0"),
+        ] {
+            assert!(
+                r.env.iter().any(|(k, v)| (k.as_str(), v.as_str()) == kv),
+                "{r:?}"
+            );
+        }
+    }
+}
+
+/// A pushed worktree `wt` whose `node_modules/` is ignored, holding a clean
+/// clone of `origin` at `node_modules/pkg` (returned).
+fn worktree_with_nested_repo(fx: &Fx) -> (PathBuf, PathBuf) {
+    let wt = fx.pushed_worktree("wt");
+    fs::write(wt.join(".gitignore"), "node_modules\n").unwrap();
+    git(fx.h(), &wt, &["add", "."]);
+    git(fx.h(), &wt, &["commit", "-m", "ignore"]);
+    git(fx.h(), &wt, &["push"]);
+    let parent = wt.join("node_modules");
+    fs::create_dir_all(&parent).unwrap();
+    let origin = fx.src.join("origin.git");
+    git(fx.h(), &parent, &["clone", origin.to_str().unwrap(), "pkg"]);
+    (wt, parent.join("pkg"))
+}
+
+/// An executable script in `dir` that creates `marker` when run (and passes
+/// stdin through, so it also works as a filter).
+fn marker_script(dir: &Path, marker: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("evil.sh");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+fn inspected(env: &FakeEnv, dir: &Path) -> bool {
+    let d = dir.display().to_string();
+    env.runs()
+        .iter()
+        .any(|r| r.program == "git" && r.args.windows(2).any(|w| w == ["-C", d.as_str()]))
+}
+
+#[test]
+fn hostile_fsmonitor_in_nested_repo_is_not_run() {
+    let fx = setup();
+    let (_wt, inner) = worktree_with_nested_repo(&fx);
+    let marker = fx.h().join("fsmonitor-ran");
+    let script = marker_script(fx.h(), &marker);
+    git(
+        fx.h(),
+        &inner,
+        &["config", "core.fsmonitor", script.to_str().unwrap()],
+    );
+    let env = FakeEnv::new(fx.h());
+    let (f, n) = run_scan(&fx, &env);
+    assert!(n.is_empty(), "{n:?}");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].blocked, None, "{:?}", f[0].detail);
+    assert!(inspected(&env, &inner), "{:?}", env.runs());
+    assert!(!marker.exists(), "the repository's fsmonitor command ran");
+    assert_all_git_hardened(&env);
+}
+
+#[test]
+fn hostile_clean_filter_in_nested_repo_blocks_without_running() {
+    let fx = setup();
+    let (_wt, inner) = worktree_with_nested_repo(&fx);
+    // Outside the work tree, so the attributes file is not itself a change.
+    fs::write(inner.join(".git/info/attributes"), "* filter=evil\n").unwrap();
+    let marker = fx.h().join("filter-ran");
+    let script = marker_script(fx.h(), &marker);
+    git(
+        fx.h(),
+        &inner,
+        &["config", "filter.evil.clean", script.to_str().unwrap()],
+    );
+    // Stat-dirty: `status` re-hashes the file through the clean filter.
+    fs::write(inner.join("README"), "hi").unwrap();
+    let env = FakeEnv::new(fx.h());
+    let (f, _) = run_scan(&fx, &env);
+    assert!(!marker.exists(), "the repository's clean filter ran");
+    assert_eq!(f.len(), 1);
+    assert_eq!(
+        f[0].blocked,
+        Some(BlockReason::NoAccess),
+        "{:?}",
+        f[0].detail
+    );
+}
+
+#[test]
+fn repo_filter_driver_skips_worktree_with_notice() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    let marker = fx.h().join("filter-ran");
+    let script = marker_script(fx.h(), &marker);
+    // In the worktree's included file: a local-scope definition all the same.
+    let inc = fx.h().join("inc.config");
+    fs::write(
+        &inc,
+        format!("[filter \"x\"]\n\tprocess = {}\n", script.display()),
+    )
+    .unwrap();
+    git(
+        fx.h(),
+        &wt,
+        &["config", "include.path", inc.to_str().unwrap()],
+    );
+    let env = FakeEnv::new(fx.h());
+    let (f, n) = run_scan(&fx, &env);
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(n.len(), 1);
+    assert!(n[0].contains("filter"), "{}", n[0]);
+    assert!(
+        !env.runs()
+            .iter()
+            .any(|r| r.args.iter().any(|a| a == "status")),
+        "{:?}",
+        env.runs()
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn user_global_filter_driver_is_trusted() {
+    let fx = setup();
+    fx.pushed_worktree("wt");
+    let mut gc = fs::read_to_string(fx.h().join(".gitconfig")).unwrap();
+    gc.push_str("[filter \"lfs\"]\n\tclean = cat\n\tsmudge = cat\n");
+    fs::write(fx.h().join(".gitconfig"), gc).unwrap();
+    let f = scan(&fx);
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].blocked, None);
 }

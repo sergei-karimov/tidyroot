@@ -3,6 +3,7 @@ pub mod clean;
 pub mod config;
 pub mod env;
 pub mod finding;
+mod git;
 pub mod i18n;
 pub mod journal;
 pub mod paths;

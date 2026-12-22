@@ -64,6 +64,55 @@ fn out(success: bool, stdout: &str, stderr: &str) -> CmdOutput {
 
 const LSOF: &str = "/usr/sbin/lsof";
 
+/// Config overrides every git call made by core must carry.
+const HARDENED: [&str; 11] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.pager=cat",
+    "--no-pager",
+];
+
+/// Registers `o` for core's hardened `git -C dir <sub...>`.
+fn with_git(env: FakeEnv, dir: &str, sub: &[&str], o: CmdOutput) -> FakeEnv {
+    let mut args = vec!["-C", dir];
+    args.extend(HARDENED);
+    args.extend(sub);
+    env.with_command("git", &args, o)
+}
+
+/// Asserts that every recorded git run carries the hardened config and env.
+fn assert_all_git_hardened(env: &FakeEnv) {
+    let runs: Vec<_> = env
+        .runs()
+        .into_iter()
+        .filter(|r| r.program == "git")
+        .collect();
+    assert!(!runs.is_empty());
+    for r in &runs {
+        assert!(
+            r.args.windows(HARDENED.len()).any(|w| w == HARDENED),
+            "{r:?}"
+        );
+        for kv in [
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_OPTIONAL_LOCKS", "0"),
+        ] {
+            assert!(
+                r.env.iter().any(|(k, v)| (k.as_str(), v.as_str()) == kv),
+                "{r:?}"
+            );
+        }
+    }
+}
+
 /// A FakeEnv whose `lsof` reports no files under the test paths.
 fn env(home: &Path) -> FakeEnv {
     FakeEnv::new(home).with_command(LSOF, &[], out(true, "p1\nf3\nn/dev/null\n", ""))
@@ -494,6 +543,15 @@ fn worktree_removed_via_trash_and_pruned() {
         "{}",
         r.journal
     );
+    // The scan, the revalidation, the dry run and the prune.
+    assert!(
+        env.runs()
+            .iter()
+            .any(|x| x.args.last().is_some_and(|a| a == "prune")),
+        "{:?}",
+        env.runs()
+    );
+    assert_all_git_hardened(&env);
 }
 
 #[test]
@@ -502,21 +560,22 @@ fn worktree_prune_failure_is_reported_after_trash() {
     let cat = rules(WT_RULE);
     let repo = fx.repo.to_str().unwrap();
     // The dry run lists only this worktree's entry, so the real prune runs (and fails).
-    let env = env(fx.h())
-        .with_command(
-            "git",
-            &["-C", repo, "worktree", "prune", "--dry-run", "--verbose"],
-            out(
-                true,
-                "Removing worktrees/wt: gitdir file points to non-existent location\n",
-                "",
-            ),
-        )
-        .with_command(
-            "git",
-            &["-C", repo, "worktree", "prune"],
-            out(false, "", "prune broke"),
-        );
+    let env = with_git(
+        env(fx.h()),
+        repo,
+        &["worktree", "prune", "--dry-run", "--verbose"],
+        out(
+            true,
+            "Removing worktrees/wt: gitdir file points to non-existent location\n",
+            "",
+        ),
+    );
+    let env = with_git(
+        env,
+        repo,
+        &["worktree", "prune"],
+        out(false, "", "prune broke"),
+    );
     let cfg = fx.config();
     let findings = scan(&cat, &env, &cfg);
     assert_eq!(findings.len(), 1);
@@ -2230,9 +2289,10 @@ fn prune_skipped_when_dry_run_lists_nothing() {
     let fx = git_setup();
     let cat = rules(WT_RULE);
     let repo = fx.repo.to_str().unwrap();
-    let env = env(fx.h()).with_command(
-        "git",
-        &["-C", repo, "worktree", "prune", "--dry-run", "--verbose"],
+    let env = with_git(
+        env(fx.h()),
+        repo,
+        &["worktree", "prune", "--dry-run", "--verbose"],
         out(true, "", ""),
     );
     let cfg = fx.config();
@@ -2252,9 +2312,10 @@ fn failed_dry_run_after_trash_is_a_notice() {
     let fx = git_setup();
     let cat = rules(WT_RULE);
     let repo = fx.repo.to_str().unwrap();
-    let env = env(fx.h()).with_command(
-        "git",
-        &["-C", repo, "worktree", "prune", "--dry-run", "--verbose"],
+    let env = with_git(
+        env(fx.h()),
+        repo,
+        &["worktree", "prune", "--dry-run", "--verbose"],
         out(false, "", "dry run broke"),
     );
     let cfg = fx.config();
