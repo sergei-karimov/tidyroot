@@ -207,11 +207,13 @@ fn worktree_admin_name(wt: &Path) -> Option<String> {
 const GIT_C_LOCALE: [(&str, &str); 1] = [("LC_ALL", "C")];
 
 /// After the worktree was trashed, runs `git worktree prune` only if its
-/// dry run would remove nothing but this worktree's admin entry `admin`;
-/// otherwise (or when `admin` is unknown) leaves every entry and records why.
+/// dry run lists this worktree's admin entry `admin` and nothing else. A dry
+/// run that lists nothing means there is nothing to prune. Otherwise (other
+/// entries would go, `admin` is unknown, or the dry run failed) every entry is
+/// left and the reason recorded as a notice: the worktree is already in the Trash.
 fn prune_own_entry(run: &mut Run, f: &Finding, ctx: &ScanCtx, repo: &str, admin: Option<&str>) {
     let Some(admin) = admin else {
-        run.notice(f, prune_left_notice(false));
+        run.notice(f, prune_left_notice(PruneLeft::UnknownEntry));
         return;
     };
     let dry = match run.command(
@@ -222,18 +224,21 @@ fn prune_own_entry(run: &mut Run, f: &Finding, ctx: &ScanCtx, repo: &str, admin:
         &GIT_C_LOCALE,
     ) {
         Ok(out) => out,
-        Err(e) => return run.fail(f, e),
+        Err(_) => return run.notice(f, prune_left_notice(PruneLeft::DryRunFailed)),
     };
     // "Removing worktrees/<name>: <why>" per entry; any other line is not understood.
     let own = format!("Removing worktrees/{admin}: ");
-    let only_own = dry
+    let lines: Vec<&str> = dry
         .stdout
         .lines()
         .chain(dry.stderr.lines())
         .filter(|l| !l.trim().is_empty())
-        .all(|l| l.starts_with(&own));
-    if !only_own {
-        run.notice(f, prune_left_notice(true));
+        .collect();
+    if lines.is_empty() {
+        return;
+    }
+    if !lines.iter().all(|l| l.starts_with(&own)) {
+        run.notice(f, prune_left_notice(PruneLeft::OthersWouldGo));
         return;
     }
     if let Err(e) = run.command(f, ctx, "git", &["-C", repo, "worktree", "prune"], &[]) {
@@ -241,21 +246,33 @@ fn prune_own_entry(run: &mut Run, f: &Finding, ctx: &ScanCtx, repo: &str, admin:
     }
 }
 
-/// Why `git worktree prune` was not run after a worktree was trashed:
-/// it would also have removed other entries, or this worktree's own entry is unknown.
-fn prune_left_notice(others_would_go: bool) -> Localized {
-    let (en, ru, et) = if others_would_go {
-        (
+/// Why `git worktree prune` was not run after a worktree was trashed.
+enum PruneLeft {
+    /// It would also have removed other entries.
+    OthersWouldGo,
+    /// This worktree's own entry is unknown.
+    UnknownEntry,
+    /// Its dry run could not be run.
+    DryRunFailed,
+}
+
+fn prune_left_notice(why: PruneLeft) -> Localized {
+    let (en, ru, et) = match why {
+        PruneLeft::OthersWouldGo => (
             "git worktree prune would also remove entries of other worktrees whose folders are missing",
             "git worktree prune удалил бы и записи других worktree, чьих папок нет на месте",
             "git worktree prune eemaldaks ka teiste worktree'de kirjed, mille kaustad puuduvad",
-        )
-    } else {
-        (
+        ),
+        PruneLeft::UnknownEntry => (
             "could not tell which repository entry belongs to this worktree",
             "не удалось определить, какая запись репозитория относится к этому worktree",
             "ei õnnestunud kindlaks teha, milline repositooriumi kirje kuulub sellele worktree'le",
-        )
+        ),
+        PruneLeft::DryRunFailed => (
+            "could not check what it would remove",
+            "не удалось проверить, что он удалил бы",
+            "ei õnnestunud kontrollida, mida see eemaldaks",
+        ),
     };
     Localized::new(
         format!(

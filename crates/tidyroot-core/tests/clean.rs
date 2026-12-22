@@ -501,11 +501,22 @@ fn worktree_prune_failure_is_reported_after_trash() {
     let fx = git_setup();
     let cat = rules(WT_RULE);
     let repo = fx.repo.to_str().unwrap();
-    let env = env(fx.h()).with_command(
-        "git",
-        &["-C", repo, "worktree", "prune"],
-        out(false, "", "prune broke"),
-    );
+    // The dry run lists only this worktree's entry, so the real prune runs (and fails).
+    let env = env(fx.h())
+        .with_command(
+            "git",
+            &["-C", repo, "worktree", "prune", "--dry-run", "--verbose"],
+            out(
+                true,
+                "Removing worktrees/wt: gitdir file points to non-existent location\n",
+                "",
+            ),
+        )
+        .with_command(
+            "git",
+            &["-C", repo, "worktree", "prune"],
+            out(false, "", "prune broke"),
+        );
     let cfg = fx.config();
     let findings = scan(&cat, &env, &cfg);
     assert_eq!(findings.len(), 1);
@@ -2212,6 +2223,58 @@ fn prune_runs_when_only_own_entry() {
     assert!(dry_run_ran(&env), "{:?}", env.runs());
     assert!(real_prune_ran(&env), "{:?}", env.runs());
     assert!(!listed(&fx, &fx.wt));
+}
+
+#[test]
+fn prune_skipped_when_dry_run_lists_nothing() {
+    let fx = git_setup();
+    let cat = rules(WT_RULE);
+    let repo = fx.repo.to_str().unwrap();
+    let env = env(fx.h()).with_command(
+        "git",
+        &["-C", repo, "worktree", "prune", "--dry-run", "--verbose"],
+        out(true, "", ""),
+    );
+    let cfg = fx.config();
+    let findings = scan(&cat, &env, &cfg);
+    let outer = wt_finding(&findings, &fx);
+    let r = run(&[outer], &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert_eq!(r.report.trashed.len(), 1);
+    assert!(dry_run_ran(&env), "{:?}", env.runs());
+    assert!(!real_prune_ran(&env), "{:?}", env.runs());
+    assert!(r.report.failed.is_empty(), "{:?}", r.report.failed);
+    assert!(r.report.notices.is_empty(), "{:?}", r.report.notices);
+}
+
+#[test]
+fn failed_dry_run_after_trash_is_a_notice() {
+    let fx = git_setup();
+    let cat = rules(WT_RULE);
+    let repo = fx.repo.to_str().unwrap();
+    let env = env(fx.h()).with_command(
+        "git",
+        &["-C", repo, "worktree", "prune", "--dry-run", "--verbose"],
+        out(false, "", "dry run broke"),
+    );
+    let cfg = fx.config();
+    let findings = scan(&cat, &env, &cfg);
+    let outer = wt_finding(&findings, &fx);
+    let r = run(std::slice::from_ref(&outer), &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert_eq!(r.report.trashed.len(), 1);
+    assert!(!fx.wt.exists());
+    assert!(!real_prune_ran(&env), "{:?}", env.runs());
+    assert!(r.report.failed.is_empty(), "{:?}", r.report.failed);
+    assert_eq!(r.report.notices.len(), 1, "{:?}", r.report.notices);
+    let (id, msg) = &r.report.notices[0];
+    assert_eq!(id, &outer.id);
+    assert!(
+        msg.get(Lang::En).contains("git worktree prune was not run"),
+        "{msg:?}"
+    );
+    assert_ne!(msg.get(Lang::En), msg.get(Lang::Ru));
+    assert_ne!(msg.get(Lang::En), msg.get(Lang::Et));
 }
 
 /// Both paths of a finding exist; the first sits in a read-only directory, so
