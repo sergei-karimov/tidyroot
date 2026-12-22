@@ -8,7 +8,7 @@ use crate::protected::{is_deletable_app_bundle, is_protected};
 use crate::rules::Rule;
 use crate::strategies::{
     self,
-    worktrees::{block_for, ignored_detail, nested_block, worktree_status},
+    worktrees::{block_for, ignored_detail, nested_state, worktree_status},
 };
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -76,14 +76,25 @@ const LSOF: &str = "/usr/sbin/lsof";
 /// every non-ASCII byte comes out as a `\xNN` escape.
 const LSOF_LOCALE: [(&str, &str); 2] = [("LC_ALL", "en_US.UTF-8"), ("LANG", "en_US.UTF-8")];
 
+/// What one lsof call says about open files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenFiles {
+    /// `(pid, absolute path)` of every readable name.
+    pub files: Vec<(u32, PathBuf)>,
+    /// For each name lsof escaped (its real path is unknown): the folder that
+    /// surely contains it, the name cut back to the last `/` before its first
+    /// `\`. `/` when the escape is in the first component.
+    pub unreadable: Vec<PathBuf>,
+}
+
 /// Files open by running processes, from one `/usr/sbin/lsof -n -P -F pn` call
 /// run in a UTF-8 locale.
 ///
-/// Only absolute `n` paths are kept. A non-zero exit with output is normal for
-/// lsof (permission noise); a spawn failure, empty output, a malformed record or
-/// a name lsof escaped (any `\` in an `n` line: the real path is unknown) is an
-/// error, so callers fail closed.
-pub fn open_files(env: &dyn Env) -> io::Result<Vec<(u32, PathBuf)>> {
+/// Only absolute `n` paths are kept. A name lsof escaped (any `\` in it) is
+/// recorded only as the folder that contains it, see [`OpenFiles::unreadable`].
+/// A non-zero exit with output is normal for lsof (permission noise); a spawn
+/// failure, empty output or a malformed record is an error, so callers fail closed.
+pub fn open_files(env: &dyn Env) -> io::Result<OpenFiles> {
     let out = env.run_env(LSOF, &["-n", "-P", "-F", "pn"], None, &LSOF_LOCALE)?;
     if out.stdout.trim().is_empty() {
         return Err(io::Error::other(format!(
@@ -92,7 +103,7 @@ pub fn open_files(env: &dyn Env) -> io::Result<Vec<(u32, PathBuf)>> {
         )));
     }
     let mut pid = None;
-    let mut files = Vec::new();
+    let mut open = OpenFiles::default();
     for line in out.stdout.lines() {
         if let Some(p) = line.strip_prefix('p') {
             pid = Some(
@@ -101,17 +112,36 @@ pub fn open_files(env: &dyn Env) -> io::Result<Vec<(u32, PathBuf)>> {
             );
         } else if let Some(name) = line.strip_prefix('n') {
             let pid = pid.ok_or_else(|| io::Error::other("lsof file before any pid"))?;
-            if name.contains('\\') {
-                return Err(io::Error::other(format!(
-                    "lsof escaped a file name, its real path is unknown: {line:?}"
-                )));
+            if !Path::new(name).is_absolute() {
+                continue;
             }
-            if Path::new(name).is_absolute() {
-                files.push((pid, PathBuf::from(name)));
+            match name.split_once('\\') {
+                Some((head, _)) => {
+                    // `head` starts with `/`, so a `/` is always found.
+                    let dir = &head[..head.rfind('/').unwrap_or(0)];
+                    open.unreadable
+                        .push(PathBuf::from(if dir.is_empty() { "/" } else { dir }));
+                }
+                None => open.files.push((pid, PathBuf::from(name))),
             }
         }
     }
-    Ok(files)
+    Ok(open)
+}
+
+/// Adds the canonical form of each path (when it differs), so lookups stay lexical.
+fn with_canonical<T: Clone>(items: Vec<(T, PathBuf)>) -> Vec<(T, PathBuf)> {
+    let mut canon: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut all = Vec::with_capacity(items.len());
+    for (t, p) in items {
+        let c = canon
+            .entry(p.clone())
+            .or_insert_with(|| p.canonicalize().ok().filter(|c| c != &p))
+            .clone();
+        all.push((t.clone(), p));
+        all.extend(c.map(|c| (t, c)));
+    }
+    all
 }
 
 /// Live system state read for revalidation: the process list once, and the
@@ -119,8 +149,8 @@ pub fn open_files(env: &dyn Env) -> io::Result<Vec<(u32, PathBuf)>> {
 pub(crate) struct LiveState<'a> {
     env: &'a dyn Env,
     procs: io::Result<Vec<ProcessInfo>>,
-    /// Open files with their canonical forms added, so lookups stay lexical.
-    open: OnceCell<io::Result<Vec<(u32, PathBuf)>>>,
+    /// Open files and unreadable folders with their canonical forms added.
+    open: OnceCell<io::Result<OpenFiles>>,
 }
 
 impl<'a> LiveState<'a> {
@@ -132,23 +162,31 @@ impl<'a> LiveState<'a> {
         }
     }
 
-    fn open(&self) -> &io::Result<Vec<(u32, PathBuf)>> {
+    fn open(&self) -> &io::Result<OpenFiles> {
         self.open.get_or_init(|| {
-            open_files(self.env).map(|files| {
-                let mut canon: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
-                let mut all = Vec::with_capacity(files.len());
-                for (pid, p) in files {
-                    let c = canon
-                        .entry(p.clone())
-                        .or_insert_with(|| p.canonicalize().ok().filter(|c| c != &p))
-                        .clone();
-                    all.push((pid, p));
-                    all.extend(c.map(|c| (pid, c)));
-                }
-                all
+            open_files(self.env).map(|o| OpenFiles {
+                files: with_canonical(o.files),
+                unreadable: with_canonical(o.unreadable.into_iter().map(|p| ((), p)).collect())
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .collect(),
             })
         })
     }
+}
+
+/// `ProcessCheckUnavailable` if an escaped open file could lie in `paths`: an
+/// unreadable folder is under one of them, or one of them is under it.
+fn unreadable_open_block(paths: &[PathBuf], unreadable: &[PathBuf]) -> Option<BlockReason> {
+    let roots: Vec<PathBuf> = paths
+        .iter()
+        .flat_map(|p| [Some(p.clone()), canonicalize_lenient(p)])
+        .flatten()
+        .collect();
+    unreadable
+        .iter()
+        .any(|u| roots.iter().any(|r| u.starts_with(r) || r.starts_with(u)))
+        .then_some(BlockReason::ProcessCheckUnavailable)
 }
 
 /// `InUse` if an open file equals or lies under any of `paths` (given or canonical).
@@ -226,26 +264,28 @@ pub(crate) fn revalidate_in(
             if is_protected(path, home) {
                 return blocked(BlockReason::Protected);
             }
-            match worktree_status(env, path, repo) {
-                Ok(status) => {
-                    if let Some(b) = block_for(&status) {
-                        return blocked(b);
-                    }
-                    // An ignored file the user was not shown would be lost unseen.
-                    if status
-                        .ignored_non_artifacts
-                        .iter()
-                        .any(|p| !f.detail.contains(&ignored_detail(p)))
-                    {
-                        return blocked(BlockReason::ChangedSinceScan);
-                    }
-                }
+            let status = match worktree_status(env, path, repo) {
+                Ok(status) => status,
                 // Cannot verify the worktree is safe: fail closed.
                 Err(_) => return blocked(BlockReason::NoAccess),
+            };
+            if let Some(b) = block_for(&status) {
+                return blocked(b);
             }
             // Work in a repository nested inside would go with the worktree.
-            if let Some((_, b)) = nested_block(env, path) {
+            let nested = nested_state(env, path);
+            if let Some((_, b)) = nested.block {
                 return blocked(b);
+            }
+            // An ignored file (its own or a nested repository's) the user was
+            // not shown would be lost unseen.
+            if status
+                .ignored_non_artifacts
+                .iter()
+                .chain(&nested.ignored_non_artifacts)
+                .any(|p| !f.detail.contains(&ignored_detail(p)))
+            {
+                return blocked(BlockReason::ChangedSinceScan);
             }
             vec![path.clone()]
         }
@@ -274,7 +314,9 @@ pub(crate) fn revalidate_in(
         return blocked(b);
     }
     match live.open() {
-        Ok(open) => match open_file_block(&targets, open) {
+        Ok(open) => match open_file_block(&targets, &open.files)
+            .or_else(|| unreadable_open_block(&targets, &open.unreadable))
+        {
             Some(b) => blocked(b),
             None => Ok(targets),
         },

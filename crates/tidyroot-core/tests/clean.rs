@@ -625,7 +625,7 @@ fn open_files_parses_lsof_output() {
         ),
     );
     assert_eq!(
-        open_files(&env).unwrap(),
+        open_files(&env).unwrap().files,
         vec![(10, PathBuf::from("/a/b")), (20, PathBuf::from("/c"))]
     );
     let empty = FakeEnv::new(home.path()).with_command(LSOF, &[], out(true, "  \n", ""));
@@ -2014,7 +2014,10 @@ fn escaped_lsof_path_blocks_deletion() {
     blob(&target, 4096);
     let lsof = format!("p42\nf3\nn{}/tool-\\xd1\\x84/data\n", home.path().display());
     let env = FakeEnv::new(home.path()).with_command(LSOF, &[], out(true, &lsof, ""));
-    assert!(open_files(&env).is_err());
+    // The real path is unknown: only the folder that surely holds it is kept.
+    let open = open_files(&env).unwrap();
+    assert!(open.files.is_empty(), "{open:?}");
+    assert_eq!(open.unreadable, vec![home.path().to_path_buf()]);
     let cat = rules(&paths_rule("c", "~/tool-ф", ""));
     let cfg = Config::default_for(home.path());
     let f = finding("c:tool", "c", trash_action(&[&target]), 4096);
@@ -2244,4 +2247,113 @@ fn failure_stops_remaining_paths(permanent: bool) {
 fn failure_stops_remaining_paths_of_finding() {
     failure_stops_remaining_paths(false);
     failure_stops_remaining_paths(true);
+}
+
+#[test]
+fn nested_repo_ignored_files_are_shown_and_revalidated() {
+    let fx = git_setup();
+    let inner = fx.wt.join("target/vendor/inner");
+    nested_clone(&fx, &inner);
+    fs::write(inner.join(".git/info/exclude"), "*.secret\n").unwrap();
+    fs::write(inner.join("a.secret"), "SECRET=1").unwrap();
+    let cat = rules(WT_RULE);
+    let env = env(fx.h());
+    let cfg = fx.config();
+    let findings = scan(&cat, &env, &cfg);
+    let outer = wt_finding(&findings, &fx);
+    assert_eq!(outer.blocked, None, "{:?}", outer.detail);
+    // Shown like the outer worktree's own ignored files, relative to it.
+    for lang in [Lang::En, Lang::Ru, Lang::Et] {
+        assert!(
+            outer
+                .detail
+                .iter()
+                .any(|d| d.get(lang).ends_with(": target/vendor/inner/a.secret")),
+            "{lang:?}: {:?}",
+            outer.detail
+        );
+    }
+    // A nested ignored file not shown at scan blocks the clean.
+    fs::write(inner.join("b.secret"), "SECRET=2").unwrap();
+    let r = run(std::slice::from_ref(&outer), &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::ChangedSinceScan)]
+    );
+    assert!(inner.join("b.secret").exists());
+    // Once both were shown, the worktree is cleaned.
+    let findings = scan(&cat, &env, &cfg);
+    let outer = wt_finding(&findings, &fx);
+    let r = run(&[outer], &cat, &env, &cfg, false);
+    let _g2 = TrashGuard::of(&r.report);
+    assert!(r.report.skipped.is_empty(), "{:?}", r.report.skipped);
+    assert_eq!(r.report.trashed.len(), 1);
+}
+
+#[test]
+fn nested_walk_skipped_when_outer_already_blocked() {
+    let fx = git_setup();
+    let inner = fx.wt.join("target/vendor/inner");
+    nested_clone(&fx, &inner);
+    fs::write(fx.wt.join("dirty.txt"), "work").unwrap();
+    let cat = rules(WT_RULE);
+    let env = env(fx.h());
+    let cfg = fx.config();
+    let findings = scan(&cat, &env, &cfg);
+    let outer = wt_finding(&findings, &fx);
+    assert_eq!(outer.blocked, Some(BlockReason::Uncommitted { files: 1 }));
+    let inner = inner.to_str().unwrap();
+    assert!(
+        !env.runs()
+            .iter()
+            .any(|x| x.program == "git" && x.args.windows(2).any(|w| w == ["-C", inner])),
+        "{:?}",
+        env.runs()
+    );
+}
+
+#[test]
+fn escaped_path_elsewhere_does_not_block() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("a/tool");
+    blob(&target, 4096);
+    // An escaped name in an unrelated folder says nothing about `target`.
+    let lsof = format!("p42\nn{}/b/\\xd1\\x84/data\n", home.path().display());
+    let env = FakeEnv::new(home.path()).with_command(LSOF, &[], out(true, &lsof, ""));
+    let cat = rules(&paths_rule("c", "~/a/tool", ""));
+    let cfg = Config::default_for(home.path());
+    let f = finding("c:tool", "c", trash_action(&[&target]), 4096);
+    let r = run(std::slice::from_ref(&f), &cat, &env, &cfg, true);
+    assert!(r.report.skipped.is_empty(), "{:?}", r.report.skipped);
+    assert!(!target.exists());
+
+    // An escape in the first path component could be anywhere: it blocks everything.
+    blob(&target, 4096);
+    let env =
+        FakeEnv::new(home.path()).with_command(LSOF, &[], out(true, "p42\nn/\\xd1\\x84/x\n", ""));
+    let r = run(&[f], &cat, &env, &cfg, true);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::ProcessCheckUnavailable)]
+    );
+    assert!(target.exists());
+}
+
+#[test]
+fn escaped_path_inside_finding_blocks() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("tool");
+    blob(&target.join("sub/x"), 4096);
+    let lsof = format!("p42\nn{}/tool/sub/\\xd1\\x84.txt\n", home.path().display());
+    let env = FakeEnv::new(home.path()).with_command(LSOF, &[], out(true, &lsof, ""));
+    let cat = rules(&paths_rule("c", "~/tool", ""));
+    let cfg = Config::default_for(home.path());
+    let f = finding("c:tool", "c", trash_action(&[&target]), 4096);
+    let r = run(&[f], &cat, &env, &cfg, true);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::ProcessCheckUnavailable)]
+    );
+    assert!(target.exists());
 }

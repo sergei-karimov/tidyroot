@@ -25,7 +25,7 @@ pub use journal::{
 };
 pub use paths::expand;
 pub use protected::{is_deletable_app_bundle, is_protected};
-pub use safety::{SkipReason, in_use_block, open_files, revalidate, running_app_block};
+pub use safety::{OpenFiles, SkipReason, in_use_block, open_files, revalidate, running_app_block};
 pub use scan::{scan, scan_collect, selected_total};
 pub use size::{SizeResult, allocated_size};
 pub use trash::{move_to_trash, trash_dir};

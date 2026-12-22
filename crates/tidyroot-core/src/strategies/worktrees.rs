@@ -289,20 +289,50 @@ fn nested_repos(wt: &Path) -> Result<Vec<PathBuf>, PathBuf> {
     Ok(out)
 }
 
-/// The first repository or worktree nested in `wt` that blocks deleting it,
-/// with the reason: uncommitted or unpushed work (the same check as for `wt`
-/// itself), or `NoAccess` when it, or a directory on the way, cannot be checked.
-pub(crate) fn nested_block(env: &dyn Env, wt: &Path) -> Option<(PathBuf, BlockReason)> {
+/// What the repositories and worktrees nested in a worktree hold.
+#[derive(Debug, Default)]
+pub(crate) struct NestedState {
+    /// The first nested repository that blocks deleting the worktree, with the
+    /// reason: uncommitted or unpushed work (the same check as for the worktree
+    /// itself), or `NoAccess` when it, or a directory on the way, cannot be checked.
+    pub(crate) block: Option<(PathBuf, BlockReason)>,
+    /// Ignored, non-artifact files of the nested repositories, relative to the
+    /// outer worktree (lost with it, like its own).
+    pub(crate) ignored_non_artifacts: Vec<String>,
+}
+
+/// Checks every repository or worktree nested in `wt` (see [`nested_repos`]).
+pub(crate) fn nested_state(env: &dyn Env, wt: &Path) -> NestedState {
     let repos = match nested_repos(wt) {
         Ok(r) => r,
-        Err(dir) => return Some((dir, BlockReason::NoAccess)),
+        Err(dir) => {
+            return NestedState {
+                block: Some((dir, BlockReason::NoAccess)),
+                ..NestedState::default()
+            };
+        }
     };
-    repos
-        .into_iter()
-        .find_map(|r| match worktree_status(env, &r, &r) {
-            Ok(status) => block_for(&status).map(|b| (r, b)),
-            Err(_) => Some((r, BlockReason::NoAccess)),
-        })
+    let mut state = NestedState::default();
+    for r in repos {
+        let status = match worktree_status(env, &r, &r) {
+            Ok(s) => s,
+            Err(_) => {
+                state.block.get_or_insert((r, BlockReason::NoAccess));
+                continue;
+            }
+        };
+        if let Some(b) = block_for(&status) {
+            state.block.get_or_insert((r.clone(), b));
+        }
+        let rel = r.strip_prefix(wt).unwrap_or(&r).display().to_string();
+        state.ignored_non_artifacts.extend(
+            status
+                .ignored_non_artifacts
+                .iter()
+                .map(|p| format!("{rel}/{p}")),
+        );
+    }
+    state
 }
 
 /// The detail line naming the nested repository at `p` that blocks its worktree.
@@ -487,9 +517,19 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
                     .iter()
                     .map(|p| ignored_detail(p)),
             );
-            let nested = nested_block(env, &wt);
-            detail.extend(nested.iter().map(|(p, b)| nested_detail(p, b)));
-            let blocked = block_for(&status).or_else(|| nested.map(|(_, b)| b));
+            // Already blocked by its own state: nested repositories cannot unblock it.
+            let blocked = block_for(&status).or_else(|| {
+                let nested = nested_state(env, &wt);
+                detail.extend(
+                    nested
+                        .ignored_non_artifacts
+                        .iter()
+                        .map(|p| ignored_detail(p)),
+                );
+                let (p, b) = nested.block?;
+                detail.push(nested_detail(&p, &b));
+                Some(b)
+            });
             let size = allocated_size(&wt);
             out(ScanEvent::Finding(Finding {
                 id: format!("{}:{}", rule.id, rel(&wt)),

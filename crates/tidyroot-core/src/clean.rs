@@ -488,3 +488,47 @@ pub fn purge_trashed(
     }
     report
 }
+
+#[cfg(test)]
+mod tests {
+    use super::worktree_admin_name;
+    use std::fs;
+
+    #[test]
+    fn admin_name_from_absolute_gitdir() {
+        let wt = tempfile::tempdir().unwrap();
+        fs::write(
+            wt.path().join(".git"),
+            "gitdir: /repo/.git/worktrees/feat\n",
+        )
+        .unwrap();
+        assert_eq!(worktree_admin_name(wt.path()).as_deref(), Some("feat"));
+    }
+
+    #[test]
+    fn admin_name_from_relative_gitdir() {
+        let wt = tempfile::tempdir().unwrap();
+        fs::write(
+            wt.path().join(".git"),
+            "gitdir: ../repo/.git/worktrees/feat-2\n",
+        )
+        .unwrap();
+        assert_eq!(worktree_admin_name(wt.path()).as_deref(), Some("feat-2"));
+    }
+
+    #[test]
+    fn admin_name_none_when_parent_is_not_worktrees() {
+        let wt = tempfile::tempdir().unwrap();
+        fs::write(wt.path().join(".git"), "gitdir: /repo/.git/modules/feat\n").unwrap();
+        assert_eq!(worktree_admin_name(wt.path()), None);
+    }
+
+    #[test]
+    fn admin_name_none_without_git_file() {
+        let wt = tempfile::tempdir().unwrap();
+        assert_eq!(worktree_admin_name(wt.path()), None);
+        // A `.git` directory (a main worktree) is not a linked worktree either.
+        fs::create_dir(wt.path().join(".git")).unwrap();
+        assert_eq!(worktree_admin_name(wt.path()), None);
+    }
+}
