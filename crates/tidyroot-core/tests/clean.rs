@@ -1986,3 +1986,227 @@ fn purgeable_matches_what_purge_removes() {
     assert_eq!(report.skipped.len(), 3);
     assert!(!ok.exists());
 }
+
+// ---------- lsof locale, nested repos, scoped prune ----------
+
+#[test]
+fn lsof_runs_with_utf8_locale() {
+    let home = tempfile::tempdir().unwrap();
+    let env = env(home.path());
+    open_files(&env).unwrap();
+    let runs = env.runs();
+    let lsof = runs.iter().find(|r| r.program == LSOF).unwrap();
+    assert_eq!(lsof.args, ["-n", "-P", "-F", "pn"]);
+    for var in ["LC_ALL", "LANG"] {
+        assert!(
+            lsof.env.iter().any(|(k, v)| k == var && v == "en_US.UTF-8"),
+            "{var} not set to en_US.UTF-8: {:?}",
+            lsof.env
+        );
+    }
+}
+
+#[test]
+fn escaped_lsof_path_blocks_deletion() {
+    let home = tempfile::tempdir().unwrap();
+    // "tool-ф": lsof without a UTF-8 locale prints the Cyrillic bytes escaped.
+    let target = home.path().join("tool-ф");
+    blob(&target, 4096);
+    let lsof = format!("p42\nf3\nn{}/tool-\\xd1\\x84/data\n", home.path().display());
+    let env = FakeEnv::new(home.path()).with_command(LSOF, &[], out(true, &lsof, ""));
+    assert!(open_files(&env).is_err());
+    let cat = rules(&paths_rule("c", "~/tool-ф", ""));
+    let cfg = Config::default_for(home.path());
+    let f = finding("c:tool", "c", trash_action(&[&target]), 4096);
+    let r = run(&[f], &cat, &env, &cfg, true);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::ProcessCheckUnavailable)]
+    );
+    assert!(target.exists());
+}
+
+/// A clone of the fixture's origin at `dir` (its `main` is pushed).
+fn nested_clone(fx: &Fx, dir: &Path) {
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    git(
+        fx.h(),
+        dir.parent().unwrap(),
+        &[
+            "clone",
+            fx.src.join("origin.git").to_str().unwrap(),
+            dir.file_name().unwrap().to_str().unwrap(),
+        ],
+    );
+}
+
+/// The finding for the fixture's worktree `wt`.
+fn wt_finding(findings: &[Finding], fx: &Fx) -> Finding {
+    findings
+        .iter()
+        .find(|f| matches!(&f.action, Action::Worktree { path, .. } if path == &fx.wt))
+        .cloned()
+        .unwrap_or_else(|| panic!("no finding for {}: {findings:?}", fx.wt.display()))
+}
+
+#[test]
+fn nested_dirty_worktree_blocks_outer() {
+    let fx = git_setup();
+    // `target/` is ignored build output for the outer worktree, so the outer
+    // `git status` does not see anything inside it.
+    let inner = fx.wt.join("target/deep/inner");
+    fs::create_dir_all(inner.parent().unwrap()).unwrap();
+    git(
+        fx.h(),
+        &fx.repo,
+        &["worktree", "add", inner.to_str().unwrap(), "-b", "inner"],
+    );
+    git(fx.h(), &inner, &["push", "-u", "origin", "inner"]);
+    let cat = rules(WT_RULE);
+    let env = env(fx.h());
+    let cfg = fx.config();
+    // Clean nested worktree: the outer one is offered.
+    let findings = scan(&cat, &env, &cfg);
+    let outer = wt_finding(&findings, &fx);
+    assert_eq!(outer.blocked, None, "{:?}", outer.detail);
+
+    // Dirtied after the scan: revalidation blocks the outer worktree.
+    fs::write(inner.join("work.txt"), "work").unwrap();
+    let r = run(std::slice::from_ref(&outer), &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::Uncommitted { files: 1 })]
+    );
+    assert!(r.report.trashed.is_empty());
+    assert!(inner.join("work.txt").exists());
+
+    // Dirty at scan: the outer worktree is blocked, and the detail names the nested path.
+    let findings = scan(&cat, &env, &cfg);
+    let outer = wt_finding(&findings, &fx);
+    assert_eq!(
+        outer.blocked,
+        Some(BlockReason::Uncommitted { files: 1 }),
+        "{:?}",
+        outer.detail
+    );
+    let shown = inner.display().to_string();
+    for lang in [Lang::En, Lang::Ru, Lang::Et] {
+        assert!(
+            outer.detail.iter().any(|d| d.get(lang).contains(&shown)),
+            "{lang:?}: {:?}",
+            outer.detail
+        );
+    }
+}
+
+#[test]
+fn nested_clean_repo_does_not_block() {
+    let fx = git_setup();
+    let inner = fx.wt.join("target/vendor/inner");
+    nested_clone(&fx, &inner);
+    let cat = rules(WT_RULE);
+    let env = env(fx.h());
+    let cfg = fx.config();
+    let findings = scan(&cat, &env, &cfg);
+    let outer = wt_finding(&findings, &fx);
+    assert_eq!(outer.blocked, None, "{:?}", outer.detail);
+    let r = run(&[outer], &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert!(r.report.skipped.is_empty(), "{:?}", r.report.skipped);
+    assert_eq!(r.report.trashed.len(), 1);
+    // The nested repo was really inspected.
+    let inner = inner.to_str().unwrap();
+    assert!(
+        env.runs()
+            .iter()
+            .any(|x| x.program == "git" && x.args.windows(2).any(|w| w == ["-C", inner])),
+        "{:?}",
+        env.runs()
+    );
+}
+
+/// Whether `git worktree list` of the fixture repo still lists `path` (which may
+/// be gone; its parent must exist).
+fn listed(fx: &Fx, path: &Path) -> bool {
+    let canon = path
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join(path.file_name().unwrap());
+    let list = git(fx.h(), &fx.repo, &["worktree", "list", "--porcelain"]);
+    list.lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .any(|p| Path::new(p) == path || Path::new(p) == canon)
+}
+
+fn dry_run_ran(env: &FakeEnv) -> bool {
+    env.runs().iter().any(|x| {
+        x.program == "git"
+            && x.args
+                .ends_with(&["prune".into(), "--dry-run".into(), "--verbose".into()])
+    })
+}
+
+fn real_prune_ran(env: &FakeEnv) -> bool {
+    env.runs()
+        .iter()
+        .any(|x| x.program == "git" && x.args.last().is_some_and(|a| a == "prune"))
+}
+
+#[test]
+fn prune_skipped_when_other_entries_would_go() {
+    let fx = git_setup();
+    // Another worktree whose folder is missing (e.g. on an unmounted disk).
+    let other = fx.src.join("other");
+    git(
+        fx.h(),
+        &fx.repo,
+        &["worktree", "add", other.to_str().unwrap(), "-b", "other"],
+    );
+    let cat = rules(WT_RULE);
+    let env = env(fx.h());
+    let cfg = fx.config();
+    let findings = scan(&cat, &env, &cfg);
+    let outer = wt_finding(&findings, &fx);
+    fs::remove_dir_all(&other).unwrap();
+    let r = run(std::slice::from_ref(&outer), &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert!(r.report.failed.is_empty(), "{:?}", r.report.failed);
+    assert_eq!(r.report.trashed.len(), 1);
+    assert!(!fx.wt.exists());
+    assert!(dry_run_ran(&env), "{:?}", env.runs());
+    assert!(!real_prune_ran(&env), "{:?}", env.runs());
+    // Nothing was pruned: the other worktree's entry and our own stale one remain.
+    assert!(listed(&fx, &other));
+    assert!(listed(&fx, &fx.wt));
+    assert_eq!(r.report.notices.len(), 1, "{:?}", r.report.notices);
+    let (id, msg) = &r.report.notices[0];
+    assert_eq!(id, &outer.id);
+    for lang in [Lang::En, Lang::Ru, Lang::Et] {
+        assert!(!msg.get(lang).is_empty());
+    }
+    assert_ne!(msg.get(Lang::En), msg.get(Lang::Ru));
+    assert_ne!(msg.get(Lang::En), msg.get(Lang::Et));
+    assert!(r.journal.contains(r#""event":"notice""#), "{}", r.journal);
+    assert!(r.journal.contains(msg.get(Lang::Ru)), "{}", r.journal);
+}
+
+#[test]
+fn prune_runs_when_only_own_entry() {
+    let fx = git_setup();
+    let cat = rules(WT_RULE);
+    let env = env(fx.h());
+    let cfg = fx.config();
+    let findings = scan(&cat, &env, &cfg);
+    let outer = wt_finding(&findings, &fx);
+    let r = run(&[outer], &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert!(r.report.failed.is_empty(), "{:?}", r.report.failed);
+    assert!(r.report.notices.is_empty(), "{:?}", r.report.notices);
+    assert_eq!(r.report.trashed.len(), 1);
+    assert!(dry_run_ran(&env), "{:?}", env.runs());
+    assert!(real_prune_ran(&env), "{:?}", env.runs());
+    assert!(!listed(&fx, &fx.wt));
+}

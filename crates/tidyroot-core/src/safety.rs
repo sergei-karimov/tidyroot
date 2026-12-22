@@ -8,7 +8,7 @@ use crate::protected::{is_deletable_app_bundle, is_protected};
 use crate::rules::Rule;
 use crate::strategies::{
     self,
-    worktrees::{block_for, ignored_detail, worktree_status},
+    worktrees::{block_for, ignored_detail, nested_block, worktree_status},
 };
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -72,13 +72,19 @@ impl SkipReason {
 /// Absolute, so a PATH without `/usr/sbin` (GUI launches) cannot hide it.
 const LSOF: &str = "/usr/sbin/lsof";
 
-/// Files open by running processes, from one `/usr/sbin/lsof -n -P -F pn` call.
+/// A UTF-8 locale makes lsof print non-ASCII names as they are; without it
+/// every non-ASCII byte comes out as a `\xNN` escape.
+const LSOF_LOCALE: [(&str, &str); 2] = [("LC_ALL", "en_US.UTF-8"), ("LANG", "en_US.UTF-8")];
+
+/// Files open by running processes, from one `/usr/sbin/lsof -n -P -F pn` call
+/// run in a UTF-8 locale.
 ///
 /// Only absolute `n` paths are kept. A non-zero exit with output is normal for
-/// lsof (permission noise); a spawn failure, empty output or a malformed record
-/// is an error, so callers fail closed.
+/// lsof (permission noise); a spawn failure, empty output, a malformed record or
+/// a name lsof escaped (any `\` in an `n` line: the real path is unknown) is an
+/// error, so callers fail closed.
 pub fn open_files(env: &dyn Env) -> io::Result<Vec<(u32, PathBuf)>> {
-    let out = env.run(LSOF, &["-n", "-P", "-F", "pn"], None)?;
+    let out = env.run_env(LSOF, &["-n", "-P", "-F", "pn"], None, &LSOF_LOCALE)?;
     if out.stdout.trim().is_empty() {
         return Err(io::Error::other(format!(
             "lsof produced no output: {}",
@@ -95,6 +101,11 @@ pub fn open_files(env: &dyn Env) -> io::Result<Vec<(u32, PathBuf)>> {
             );
         } else if let Some(name) = line.strip_prefix('n') {
             let pid = pid.ok_or_else(|| io::Error::other("lsof file before any pid"))?;
+            if name.contains('\\') {
+                return Err(io::Error::other(format!(
+                    "lsof escaped a file name, its real path is unknown: {line:?}"
+                )));
+            }
             if Path::new(name).is_absolute() {
                 files.push((pid, PathBuf::from(name)));
             }
@@ -169,9 +180,9 @@ pub fn revalidate(f: &Finding, rule: &Rule, ctx: &ScanCtx) -> Result<(), SkipRea
 
 /// First failing check wins: process list, existence, binding of the action to
 /// its rule, protection, the rule's own live conditions (unused apps), worktree
-/// state, running apps / in-use executables, open files. On success returns the
-/// vetted paths to act on (empty for a Command); the caller must act on exactly
-/// these and nothing else.
+/// state (its own and that of repositories nested in it), running apps / in-use
+/// executables, open files. On success returns the vetted paths to act on
+/// (empty for a Command); the caller must act on exactly these and nothing else.
 pub(crate) fn revalidate_in(
     f: &Finding,
     rule: &Rule,
@@ -231,6 +242,10 @@ pub(crate) fn revalidate_in(
                 }
                 // Cannot verify the worktree is safe: fail closed.
                 Err(_) => return blocked(BlockReason::NoAccess),
+            }
+            // Work in a repository nested inside would go with the worktree.
+            if let Some((_, b)) = nested_block(env, path) {
+                return blocked(b);
             }
             vec![path.clone()]
         }

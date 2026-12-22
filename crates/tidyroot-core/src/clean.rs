@@ -2,8 +2,9 @@
 //! immediately before its action; anything that changed is skipped.
 
 use crate::catalog::Catalog;
+use crate::env::CmdOutput;
 use crate::finding::{Action, Finding, ScanCtx};
-use crate::i18n::Lang;
+use crate::i18n::{Lang, Localized};
 use crate::journal::{Journal, JournalEvent, TrashedItem};
 use crate::safety::{LiveState, SkipReason, existing_paths, revalidate_in};
 use crate::size::allocated_size;
@@ -29,6 +30,9 @@ pub struct CleanReport {
     pub skipped: Vec<(String, SkipReason)>,
     /// `(finding id, error)`.
     pub failed: Vec<(String, String)>,
+    /// `(finding id, message)`: something the user should know about an
+    /// action that otherwise completed.
+    pub notices: Vec<(String, Localized)>,
 }
 
 /// Commands first, then worktrees, then Trash paths (so items inside a
@@ -68,6 +72,17 @@ impl Run<'_> {
             },
         );
         self.report.skipped.push((f.id.clone(), reason));
+    }
+
+    fn notice(&mut self, f: &Finding, message: Localized) {
+        self.log(
+            &f.id,
+            JournalEvent::Notice {
+                finding_id: f.id.clone(),
+                message: message.clone(),
+            },
+        );
+        self.report.notices.push((f.id.clone(), message));
     }
 
     fn fail(&mut self, f: &Finding, error: String) {
@@ -122,7 +137,7 @@ impl Run<'_> {
         }
     }
 
-    /// Runs a command, journals it; `Ok(())` only on a successful exit.
+    /// Runs a command, journals it; `Ok` (with its output) only on a successful exit.
     fn command(
         &mut self,
         f: &Finding,
@@ -130,11 +145,16 @@ impl Run<'_> {
         program: &str,
         args: &[&str],
         envs: &[(&str, &str)],
-    ) -> Result<(), String> {
-        let (success, stderr) = match ctx.env.run_env(program, args, None, envs) {
-            Ok(out) => (out.success, out.stderr),
-            Err(e) => (false, e.to_string()),
-        };
+    ) -> Result<CmdOutput, String> {
+        let out = ctx
+            .env
+            .run_env(program, args, None, envs)
+            .unwrap_or_else(|e| CmdOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: e.to_string(),
+            });
+        let (success, stderr) = (out.success, out.stderr.clone());
         self.log(
             &f.id,
             JournalEvent::CommandRun {
@@ -150,7 +170,7 @@ impl Run<'_> {
             },
         );
         if success {
-            Ok(())
+            Ok(out)
         } else {
             let stderr = stderr.trim();
             Err(format!(
@@ -164,6 +184,92 @@ impl Run<'_> {
             ))
         }
     }
+}
+
+/// The name of a linked worktree's admin entry in its repository
+/// (`<repo>/.git/worktrees/<name>`), from the `gitdir:` line of `<wt>/.git`.
+/// `None` when that file is missing or does not point into a `worktrees` dir.
+fn worktree_admin_name(wt: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(wt.join(".git")).ok()?;
+    let gitdir = Path::new(
+        text.strip_prefix("gitdir: ")?
+            .trim_end_matches(['\n', '\r']),
+    );
+    let name = gitdir.file_name()?.to_str()?;
+    (gitdir.parent()?.file_name()? == "worktrees").then(|| name.to_string())
+}
+
+/// Locale-independent git messages, so the dry-run output can be parsed.
+const GIT_C_LOCALE: [(&str, &str); 1] = [("LC_ALL", "C")];
+
+/// After the worktree was trashed, runs `git worktree prune` only if its
+/// dry run would remove nothing but this worktree's admin entry `admin`;
+/// otherwise (or when `admin` is unknown) leaves every entry and records why.
+fn prune_own_entry(run: &mut Run, f: &Finding, ctx: &ScanCtx, repo: &str, admin: Option<&str>) {
+    let Some(admin) = admin else {
+        run.notice(f, prune_left_notice(false));
+        return;
+    };
+    let dry = match run.command(
+        f,
+        ctx,
+        "git",
+        &["-C", repo, "worktree", "prune", "--dry-run", "--verbose"],
+        &GIT_C_LOCALE,
+    ) {
+        Ok(out) => out,
+        Err(e) => return run.fail(f, e),
+    };
+    // "Removing worktrees/<name>: <why>" per entry; any other line is not understood.
+    let own = format!("Removing worktrees/{admin}: ");
+    let only_own = dry
+        .stdout
+        .lines()
+        .chain(dry.stderr.lines())
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.starts_with(&own));
+    if !only_own {
+        run.notice(f, prune_left_notice(true));
+        return;
+    }
+    if let Err(e) = run.command(f, ctx, "git", &["-C", repo, "worktree", "prune"], &[]) {
+        run.fail(f, e);
+    }
+}
+
+/// Why `git worktree prune` was not run after a worktree was trashed:
+/// it would also have removed other entries, or this worktree's own entry is unknown.
+fn prune_left_notice(others_would_go: bool) -> Localized {
+    let (en, ru, et) = if others_would_go {
+        (
+            "git worktree prune would also remove entries of other worktrees whose folders are missing",
+            "git worktree prune удалил бы и записи других worktree, чьих папок нет на месте",
+            "git worktree prune eemaldaks ka teiste worktree'de kirjed, mille kaustad puuduvad",
+        )
+    } else {
+        (
+            "could not tell which repository entry belongs to this worktree",
+            "не удалось определить, какая запись репозитория относится к этому worktree",
+            "ei õnnestunud kindlaks teha, milline repositooriumi kirje kuulub sellele worktree'le",
+        )
+    };
+    Localized::new(
+        format!(
+            "The worktree is in the Trash, but git worktree prune was not run: {en}. \
+             The repository's stale entry for this worktree was left; other worktrees \
+             with missing folders were not touched."
+        ),
+        format!(
+            "Worktree в Корзине, но git worktree prune не запускался: {ru}. \
+             Устаревшая запись репозитория об этом worktree оставлена; другие worktree \
+             с отсутствующими папками не тронуты."
+        ),
+        format!(
+            "Worktree on prügikastis, kuid git worktree prune'i ei käivitatud: {et}. \
+             Repositooriumi aegunud kirje selle worktree kohta jäeti alles; teisi \
+             puuduvate kaustadega worktree'sid ei puudutatud."
+        ),
+    )
 }
 
 /// Removes `path` without following a symlink at `path` itself.
@@ -242,6 +348,8 @@ pub fn clean(
                     run.fail(f, "worktree revalidation returned no single path".into());
                     continue;
                 };
+                // Read before trashing: the `.git` file goes with the worktree.
+                let admin = worktree_admin_name(path);
                 if !run.trash(f, path, size_of(path)) {
                     continue;
                 }
@@ -249,17 +357,14 @@ pub fn clean(
                     run.fail(f, "git worktree prune: non-UTF-8 repo path".into());
                     continue;
                 };
-                if let Err(e) = run.command(f, ctx, "git", &["-C", repo, "worktree", "prune"], &[])
-                {
-                    run.fail(f, e);
-                }
+                prune_own_entry(&mut run, f, ctx, repo, admin.as_deref());
             }
             Action::Command { program, args, env } => {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 let envs: Vec<(&str, &str)> =
                     env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 match run.command(f, ctx, program, &args, &envs) {
-                    Ok(()) => run.report.freed_bytes += f.bytes,
+                    Ok(_) => run.report.freed_bytes += f.bytes,
                     Err(e) => run.fail(f, e),
                 }
             }

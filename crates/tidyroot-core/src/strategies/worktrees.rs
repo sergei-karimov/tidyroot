@@ -3,7 +3,7 @@
 
 use crate::env::Env;
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
-use crate::i18n::{Localized, never, unknown};
+use crate::i18n::{Lang, Localized, never, unknown};
 use crate::protected::is_protected;
 use crate::rules::{Kind, Risk, Rule};
 use crate::size::allocated_size;
@@ -252,6 +252,68 @@ pub fn block_for(status: &WorktreeStatus) -> Option<BlockReason> {
     }
 }
 
+/// How deep below a worktree's top level nested repositories are looked for.
+const NESTED_MAX_DEPTH: usize = 8;
+
+/// Directories below `wt` (not `wt` itself) that hold a `.git` entry (file or
+/// directory), at most 8 levels deep, in path order. Symlinks are not followed,
+/// and a nested repository is not descended into: its own check covers it.
+/// `Err` names a directory that could not be read.
+fn nested_repos(wt: &Path) -> Result<Vec<PathBuf>, PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), PathBuf> {
+        let entries: io::Result<Vec<_>> = std::fs::read_dir(dir).and_then(|rd| rd.collect());
+        let mut entries = entries.map_err(|_| dir.to_path_buf())?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            // The `.git` of `dir` itself: the outer worktree's own, or one
+            // already handled by the caller.
+            if e.file_name() == ".git" {
+                continue;
+            }
+            let is_dir = e.file_type().map_err(|_| e.path())?.is_dir();
+            if !is_dir {
+                continue;
+            }
+            let sub = e.path();
+            if std::fs::symlink_metadata(sub.join(".git")).is_ok() {
+                out.push(sub);
+            } else if depth + 1 < NESTED_MAX_DEPTH {
+                walk(&sub, depth + 1, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(wt, 0, &mut out)?;
+    Ok(out)
+}
+
+/// The first repository or worktree nested in `wt` that blocks deleting it,
+/// with the reason: uncommitted or unpushed work (the same check as for `wt`
+/// itself), or `NoAccess` when it, or a directory on the way, cannot be checked.
+pub(crate) fn nested_block(env: &dyn Env, wt: &Path) -> Option<(PathBuf, BlockReason)> {
+    let repos = match nested_repos(wt) {
+        Ok(r) => r,
+        Err(dir) => return Some((dir, BlockReason::NoAccess)),
+    };
+    repos
+        .into_iter()
+        .find_map(|r| match worktree_status(env, &r, &r) {
+            Ok(status) => block_for(&status).map(|b| (r, b)),
+            Err(_) => Some((r, BlockReason::NoAccess)),
+        })
+}
+
+/// The detail line naming the nested repository at `p` that blocks its worktree.
+fn nested_detail(p: &Path, reason: &BlockReason) -> Localized {
+    let p = p.display();
+    Localized::new(
+        format!("Nested repository {p}: {}", reason.message(Lang::En)),
+        format!("Вложенный репозиторий {p}: {}", reason.message(Lang::Ru)),
+        format!("Sisemine repositoorium {p}: {}", reason.message(Lang::Et)),
+    )
+}
+
 /// True iff `path` is currently one of the linked worktrees of `repo` that the
 /// scan would offer (not main, bare, prunable or locked). Compared canonically.
 pub fn is_offered_worktree(env: &dyn Env, repo: &Path, path: &Path) -> bool {
@@ -424,6 +486,9 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
                     .iter()
                     .map(|p| ignored_detail(p)),
             );
+            let nested = nested_block(env, &wt);
+            detail.extend(nested.iter().map(|(p, b)| nested_detail(p, b)));
+            let blocked = block_for(&status).or_else(|| nested.map(|(_, b)| b));
             let size = allocated_size(&wt);
             out(ScanEvent::Finding(Finding {
                 id: format!("{}:{}", rule.id, rel(&wt)),
@@ -436,7 +501,7 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
                 detail,
                 bytes: size.bytes,
                 size_partial: size.partial,
-                blocked: block_for(&status),
+                blocked,
                 action: Action::Worktree {
                     repo: repo.clone(),
                     path: wt.clone(),

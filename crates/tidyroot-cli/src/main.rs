@@ -416,6 +416,9 @@ fn clean_cmd(app: &App, ids: &[String], defaults: bool, yes: bool, permanent: bo
     for (id, err) in &report.failed {
         println!("{}: {} — {err}", t.failed, title_of(id));
     }
+    for (id, msg) in &report.notices {
+        println!("{}: {} — {}", t.notices, title_of(id), msg.get(lang));
+    }
     if !report.trashed.is_empty() {
         let bytes: u64 = report.trashed.iter().map(|i| i.bytes).sum();
         println!("\n{}", moved_to_trash(lang, &format_size(bytes)));

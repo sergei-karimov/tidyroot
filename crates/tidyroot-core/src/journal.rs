@@ -3,6 +3,8 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::i18n::Localized;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
@@ -46,6 +48,11 @@ pub enum JournalEvent {
     },
     Purged {
         path: PathBuf,
+    },
+    /// Something the user should know about an action that otherwise completed.
+    Notice {
+        finding_id: String,
+        message: Localized,
     },
     /// An action was attempted (or could not be attempted) and did not complete.
     Failed {
