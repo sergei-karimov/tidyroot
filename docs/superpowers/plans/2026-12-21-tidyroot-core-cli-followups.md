@@ -38,3 +38,23 @@ Deferred items from the per-task and final reviews of feat/core-cli (copied from
 - Task 15: minor (deferred): thin table-assertion tests; group_by test hard-codes found==1; gradle caches trashed during in-flight build (recoverable)
 - Task 16: minor (deferred): purge qualification duplicated inline vs purgeable (pinned by test); latest_trash_session hard-errors on unreadable newer session (fail-safe); no CLI test for purge exit 1; chmod-based tests fail as root; prompt shows [y/N] in all langs; yellow+red under one "Review" header
 - Deferred to plan 2: HOME=/ accepted; format_size units not localized (GB in ru/et); brew after_delete should mention old kegs removed.
+
+## After the PR #1 review fixes (2026-12-22)
+
+Deferred minor items from the per-task and final reviews of the 13-finding fix plan.
+
+- `volume_of` calls `libc::statfs` directly instead of going through `Env`. Because of this, tests cannot fake two volumes with different Spotlight indexing states.
+- The worktree nested-repo walk:
+  - It stops at depth 8 without saying so, so a repo deeper than that is not checked.
+  - At scan and at revalidate it walks into `node_modules` and `target`.
+- There is a small race between `git worktree prune --dry-run` and the real prune. If another worktree's folder vanishes in between, its entry is pruned. Git cannot prune a single entry.
+- An lsof escape blocks every finding under the folder where the escape appears (a lexical prefix match).
+- `vscode_obsolete` always reads profiles from `Code/User/profiles`. A user rule for a fork such as Cursor would ignore that fork's profiles.
+- The app-copy name match is a case-insensitive prefix: `GoLandHelper.app` counts as GoLand. An old, unused EAP also keeps the stable build's shared data. Both err toward leaving data out.
+- No revalidate test covers `Keep::CurrentSymlink` being repointed. `group_children` re-reads the parent folder for every path.
+- Duplicated helpers:
+  - `open_file_block` and `unreadable_open_block` both build the list of roots;
+  - the docker status filters are repeated;
+  - `remote_host_notice` lives in `docker.rs` but Ollama uses it too.
+- The docker context is inspected even when `DOCKER_HOST=unix://…`, so a remote context is skipped even though commands would go to the local socket (conservative).
+- `Config::load` expands `~`, so `save` writes absolute roots.
