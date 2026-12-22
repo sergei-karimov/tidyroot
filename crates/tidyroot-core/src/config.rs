@@ -108,9 +108,17 @@ pub fn normalize_roots(roots: &[PathBuf], home: &Path) -> Vec<PathBuf> {
             unique.push(r);
         }
     }
+    // Nesting is judged on the resolved, lowercased path, so spellings that
+    // differ only in case (case-insensitive volumes) still nest.
+    let key = |r: &Path| {
+        let p = std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
+        PathBuf::from(p.to_string_lossy().to_lowercase())
+    };
+    let keys: Vec<PathBuf> = unique.iter().map(|r| key(r)).collect();
     unique
         .iter()
-        .filter(|r| !unique.iter().any(|o| o != *r && r.starts_with(o)))
-        .cloned()
+        .zip(&keys)
+        .filter(|(_, k)| !keys.iter().any(|o| o != *k && k.starts_with(o)))
+        .map(|(r, _)| r.clone())
         .collect()
 }

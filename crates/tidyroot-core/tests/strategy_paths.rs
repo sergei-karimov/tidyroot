@@ -292,3 +292,24 @@ fn nested_root_is_dropped() {
     let roots = normalize_roots(&[inner.clone(), other.clone(), outer.clone()], home.path());
     assert_eq!(roots, vec![other, outer]);
 }
+
+#[test]
+fn case_differing_nested_root_is_dropped() {
+    use tidyroot_core::config::normalize_roots;
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join("Projects/app")).unwrap();
+    let (outer, inner) = (
+        home.path().join("Projects"),
+        home.path().join("projects/app"),
+    );
+    assert_eq!(
+        normalize_roots(&[outer.clone(), inner.clone()], home.path()),
+        vec![outer.clone()]
+    );
+    // Missing roots are compared lowercased.
+    let (m_outer, m_inner) = (home.path().join("Gone"), home.path().join("gone/app"));
+    assert_eq!(
+        normalize_roots(&[m_outer.clone(), m_inner], home.path()),
+        vec![m_outer]
+    );
+}
