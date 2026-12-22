@@ -329,11 +329,15 @@ fn nested_repos(wt: &Path) -> Result<Vec<PathBuf>, PathBuf> {
             if e.file_name() == ".git" {
                 continue;
             }
-            // Does not follow symlinks: a link to a directory is not a directory here.
-            let meta = e.metadata().map_err(|_| e.path())?;
-            if !meta.is_dir() {
+            // From the directory entry (no extra syscall where the file system
+            // reports the type), not following symlinks: a link to a directory
+            // is not a directory here.
+            let is_dir = e.file_type().map_err(|_| e.path())?.is_dir();
+            if !is_dir {
                 continue;
             }
+            // `lstat` only for directories, for their identity.
+            let meta = e.metadata().map_err(|_| e.path())?;
             let sub = e.path();
             // Safety net for a directory reachable twice (bind mounts, nullfs);
             // not expected to fire on APFS, where directories cannot be hardlinked.
@@ -360,13 +364,15 @@ pub(crate) struct NestedState {
     /// The first nested repository that blocks deleting the worktree, with the
     /// reason: uncommitted or unpushed work (the same check as for the worktree
     /// itself), or `NoAccess` when it, or a directory on the way, cannot be checked.
+    /// The check stops there: the worktree cannot be deleted anyway.
     pub(crate) block: Option<(PathBuf, BlockReason)>,
     /// Ignored, non-artifact files of the nested repositories, relative to the
-    /// outer worktree (lost with it, like its own).
+    /// outer worktree (lost with it, like its own). Empty when `block` is set.
     pub(crate) ignored_non_artifacts: Vec<String>,
 }
 
-/// Checks every repository or worktree nested in `wt` (see [`nested_repos`]).
+/// Checks the repositories and worktrees nested in `wt` (see [`nested_repos`])
+/// in path order, up to the first one that blocks.
 pub(crate) fn nested_state(env: &dyn Env, wt: &Path) -> NestedState {
     let repos = match nested_repos(wt) {
         Ok(r) => r,
@@ -377,17 +383,18 @@ pub(crate) fn nested_state(env: &dyn Env, wt: &Path) -> NestedState {
             };
         }
     };
+    let blocked = |r: PathBuf, b: BlockReason| NestedState {
+        block: Some((r, b)),
+        ..NestedState::default()
+    };
     let mut state = NestedState::default();
     for r in repos {
         let status = match worktree_status(env, &r, &r) {
             Ok(s) => s,
-            Err(_) => {
-                state.block.get_or_insert((r, BlockReason::NoAccess));
-                continue;
-            }
+            Err(_) => return blocked(r, BlockReason::NoAccess),
         };
         if let Some(b) = block_for(&status) {
-            state.block.get_or_insert((r.clone(), b));
+            return blocked(r, b);
         }
         let rel = r.strip_prefix(wt).unwrap_or(&r).display().to_string();
         state.ignored_non_artifacts.extend(

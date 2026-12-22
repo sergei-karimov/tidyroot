@@ -862,12 +862,11 @@ fn failed_config_read_skips_worktree() {
     assert_eq!(n.len(), 1, "{n:?}");
 }
 
-#[test]
-fn repo_inside_nested_repos_ignored_folder_is_checked() {
-    let fx = setup();
+/// A pushed worktree `wt` with clean clones of `origin` at `vendor/a` and
+/// `vendor/a/build/b`: `vendor/` is ignored by `wt`, `build/` by `a`, so
+/// neither status sees `b`. `b` holds an ignored `k.secret`. Returns `(a, b)`.
+fn deep_nested_repos(fx: &Fx) -> (PathBuf, PathBuf) {
     let wt = fx.pushed_worktree("wt");
-    // `vendor/` is ignored by the outer worktree, `build/` by the nested `a`,
-    // so neither status sees the repository `b` below them.
     fs::write(wt.join(".gitignore"), "vendor\n").unwrap();
     git(fx.h(), &wt, &["add", "."]);
     git(fx.h(), &wt, &["commit", "-m", "ignore"]);
@@ -884,6 +883,13 @@ fn repo_inside_nested_repos_ignored_folder_is_checked() {
     let b = build.join("b");
     fs::write(b.join(".git/info/exclude"), "*.secret\n").unwrap();
     fs::write(b.join("k.secret"), "SECRET=1").unwrap();
+    (a, b)
+}
+
+#[test]
+fn repo_inside_nested_repos_ignored_folder_is_checked() {
+    let fx = setup();
+    let (a, b) = deep_nested_repos(&fx);
     fs::write(b.join("local.txt"), "x").unwrap();
     git(fx.h(), &b, &["add", "local.txt"]);
     git(fx.h(), &b, &["commit", "-m", "local"]);
@@ -905,7 +911,22 @@ fn repo_inside_nested_repos_ignored_folder_is_checked() {
             "{lang:?}: {:?}",
             f[0].detail
         );
-        // The deeper repository's ignored files are shown relative to the outer worktree.
+    }
+    assert!(inspected(&env, &a), "{:?}", env.runs());
+    assert!(inspected(&env, &b), "{:?}", env.runs());
+    assert_all_git_hardened(&env);
+}
+
+#[test]
+fn deep_nested_ignored_files_are_shown_relative_to_the_worktree() {
+    let fx = setup();
+    deep_nested_repos(&fx);
+    let env = FakeEnv::new(fx.h());
+    let (f, n) = run_scan(&fx, &env);
+    assert!(n.is_empty(), "{n:?}");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].blocked, None, "{:?}", f[0].detail);
+    for lang in [Lang::En, Lang::Ru, Lang::Et] {
         assert!(
             f[0].detail
                 .iter()
@@ -914,9 +935,6 @@ fn repo_inside_nested_repos_ignored_folder_is_checked() {
             f[0].detail
         );
     }
-    assert!(inspected(&env, &a), "{:?}", env.runs());
-    assert!(inspected(&env, &b), "{:?}", env.runs());
-    assert_all_git_hardened(&env);
 }
 
 /// An executable script in `dir` that creates `marker` and fails, as a stand-in
@@ -998,4 +1016,57 @@ fn promisor_config_skips_worktree_with_notice() {
             "{k}"
         );
     }
+}
+
+#[test]
+fn scan_stops_at_first_blocking_nested_repo() {
+    let fx = setup();
+    let (wt, first) = worktree_with_nested_repo(&fx);
+    fs::write(first.join("dirty.txt"), "x").unwrap();
+    // After `pkg` in path order.
+    let second = wt.join("node_modules/qkg");
+    git(
+        fx.h(),
+        &wt.join("node_modules"),
+        &["clone", fx.src.join("origin.git").to_str().unwrap(), "qkg"],
+    );
+    let env = FakeEnv::new(fx.h());
+    let (f, n) = run_scan(&fx, &env);
+    assert!(n.is_empty(), "{n:?}");
+    assert_eq!(
+        f[0].blocked,
+        Some(BlockReason::Uncommitted { files: 1 }),
+        "{:?}",
+        f[0].detail
+    );
+    assert!(inspected(&env, &first));
+    assert!(!inspected(&env, &second), "{:?}", env.runs());
+}
+
+#[test]
+fn nested_walk_does_not_follow_symlinks() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    fs::write(wt.join(".gitignore"), "link\n").unwrap();
+    git(fx.h(), &wt, &["add", "."]);
+    git(fx.h(), &wt, &["commit", "-m", "ignore"]);
+    git(fx.h(), &wt, &["push"]);
+    // A dirty repository outside the worktree, reachable only through a link.
+    let outside = fx.h().join("outside");
+    git(
+        fx.h(),
+        fx.h(),
+        &[
+            "clone",
+            fx.src.join("origin.git").to_str().unwrap(),
+            "outside",
+        ],
+    );
+    fs::write(outside.join("dirty.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(&outside, wt.join("link")).unwrap();
+    let env = FakeEnv::new(fx.h());
+    let (f, n) = run_scan(&fx, &env);
+    assert!(n.is_empty(), "{n:?}");
+    assert_eq!(f[0].blocked, None, "{:?}", f[0].detail);
+    assert!(!inspected(&env, &wt.join("link")), "{:?}", env.runs());
 }
