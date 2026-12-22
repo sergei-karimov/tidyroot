@@ -2210,3 +2210,38 @@ fn prune_runs_when_only_own_entry() {
     assert!(real_prune_ran(&env), "{:?}", env.runs());
     assert!(!listed(&fx, &fx.wt));
 }
+
+/// Both paths of a finding exist; the first sits in a read-only directory, so
+/// moving or deleting it fails.
+fn failure_stops_remaining_paths(permanent: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let ro = home.path().join("ro");
+    let (a, b) = (ro.join("a"), home.path().join("b"));
+    blob(&a, 4096);
+    blob(&b, 4096);
+    let cat = rules(&paths_rule_n("c", &["~/ro/a", "~/b"], ""));
+    let f = finding("c:x", "c", trash_action(&[&a, &b]), 8192);
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    let env = env(home.path());
+    let cfg = Config::default_for(home.path());
+    let r = run(&[f], &cat, &env, &cfg, permanent);
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = TrashGuard::of(&r.report);
+    assert!(a.exists(), "the failed path stays");
+    assert!(b.exists(), "the remaining path must not be touched");
+    assert!(r.report.trashed.is_empty());
+    assert_eq!(r.report.failed.len(), 1, "{:?}", r.report.failed);
+    assert_eq!(r.report.notices.len(), 1, "{:?}", r.report.notices);
+    let n = &r.report.notices[0].1;
+    assert!(n.get(Lang::En).contains("remaining 1 path"), "{n:?}");
+    assert!(n.get(Lang::Ru).contains("1"), "{n:?}");
+    assert!(n.get(Lang::Et).contains("1"), "{n:?}");
+    assert!(r.journal.contains("remaining 1 path"), "{}", r.journal);
+}
+
+#[test]
+fn failure_stops_remaining_paths_of_finding() {
+    failure_stops_remaining_paths(false);
+    failure_stops_remaining_paths(true);
+}

@@ -120,7 +120,7 @@ impl Run<'_> {
         }
     }
 
-    fn delete(&mut self, f: &Finding, path: &Path, bytes: u64) {
+    fn delete(&mut self, f: &Finding, path: &Path, bytes: u64) -> bool {
         match remove_path(path) {
             Ok(()) => {
                 self.log(
@@ -132,8 +132,12 @@ impl Run<'_> {
                     },
                 );
                 self.report.freed_bytes += bytes;
+                true
             }
-            Err(e) => self.fail(f, format!("{}: {e}", path.display())),
+            Err(e) => {
+                self.fail(f, format!("{}: {e}", path.display()));
+                false
+            }
         }
     }
 
@@ -272,6 +276,20 @@ fn prune_left_notice(others_would_go: bool) -> Localized {
     )
 }
 
+/// After a path of a finding failed: the others were left as they are.
+fn remaining_untouched_notice(rest: usize) -> Localized {
+    let en = if rest == 1 {
+        "the remaining 1 path was not touched".to_string()
+    } else {
+        format!("the remaining {rest} paths were not touched")
+    };
+    Localized::new(
+        format!("Stopped at the failure: {en}"),
+        format!("Остановлено после ошибки: остальные пути ({rest}) не тронуты"),
+        format!("Peatatud tõrke tõttu: ülejäänud teed ({rest}) jäeti puutumata"),
+    )
+}
+
 /// Removes `path` without following a symlink at `path` itself.
 fn remove_path(path: &Path) -> io::Result<()> {
     if std::fs::symlink_metadata(path)?.is_dir() {
@@ -335,11 +353,19 @@ pub fn clean(
         match &f.action {
             Action::Trash { .. } => {
                 // Exactly the vetted paths, never re-derived.
-                for path in &targets {
-                    if opts.permanent {
-                        run.delete(f, path, size_of(path));
+                // In listed order; the first failure leaves the rest untouched.
+                for (i, path) in targets.iter().enumerate() {
+                    let ok = if opts.permanent {
+                        run.delete(f, path, size_of(path))
                     } else {
-                        run.trash(f, path, size_of(path));
+                        run.trash(f, path, size_of(path))
+                    };
+                    if !ok {
+                        let rest = targets.len() - i - 1;
+                        if rest > 0 {
+                            run.notice(f, remaining_untouched_notice(rest));
+                        }
+                        break;
                     }
                 }
             }

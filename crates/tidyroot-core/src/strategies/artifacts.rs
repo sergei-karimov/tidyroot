@@ -1,5 +1,6 @@
 //! Project artifacts strategy: build output dirs (`target`, `node_modules`, ...) next to project markers.
 
+use crate::config::normalize_roots;
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
 use crate::i18n::Localized;
 use crate::paths::inside_without_symlinks;
@@ -88,8 +89,8 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         seen: HashSet::new(),
         out,
     };
-    for root in &ctx.config.project_roots {
-        walk.dir(root, 0);
+    for root in normalize_roots(&ctx.config.project_roots, ctx.env.home()) {
+        walk.dir(&root, 0);
     }
 }
 

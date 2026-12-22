@@ -275,9 +275,18 @@ fn print_item(f: &Finding, lang: Lang) {
         f.title.get(lang),
         f.id
     );
-    if let Action::Command { program, args, env } = &f.action {
-        let vars: String = env.iter().map(|(k, v)| format!("{k}={v} ")).collect();
-        println!("      $ {vars}{program} {}", args.join(" "));
+    match &f.action {
+        Action::Command { program, args, env } => {
+            let vars: String = env.iter().map(|(k, v)| format!("{k}={v} ")).collect();
+            println!("      $ {vars}{program} {}", args.join(" "));
+        }
+        // Everything that will be removed is shown, as in the GUI.
+        Action::Trash { paths } if paths.len() > 1 => {
+            for p in paths {
+                println!("      {}", p.display());
+            }
+        }
+        _ => {}
     }
     for d in &f.detail {
         println!("      {}", d.get(lang));

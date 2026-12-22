@@ -253,3 +253,42 @@ fn duplicate_patterns_one_finding() {
     let found = scan(&rule("\"~/.gradle/caches\", \"~/.gradle/*\"", ""), &env);
     assert_eq!(found.len(), 1);
 }
+
+#[test]
+fn roots_differing_only_in_case_are_one_root() {
+    use tidyroot_core::config::normalize_roots;
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join("Projects")).unwrap();
+    let (upper, lower) = (home.path().join("Projects"), home.path().join("projects"));
+    // One folder on a case-insensitive volume (APFS default); on a
+    // case-sensitive one the second spelling is a missing root with the
+    // same name ignoring case, so it is dropped as well.
+    let roots = normalize_roots(&[upper.clone(), lower], home.path());
+    assert_eq!(roots, vec![upper.clone()]);
+    // Missing roots are compared as written, case-insensitively, after `~`.
+    let missing = normalize_roots(
+        &[
+            home.path().join("Nope"),
+            "~/nope".into(),
+            home.path().join("nope"),
+        ],
+        home.path(),
+    );
+    assert_eq!(missing, vec![home.path().join("Nope")]);
+    // The defaults list a folder once even when two spellings resolve to it.
+    let c = Config::default_for(home.path());
+    assert_eq!(c.project_roots, vec![upper]);
+}
+
+#[test]
+fn nested_root_is_dropped() {
+    use tidyroot_core::config::normalize_roots;
+    let home = tempfile::tempdir().unwrap();
+    let outer = home.path().join("src");
+    let inner = outer.join("app");
+    fs::create_dir_all(&inner).unwrap();
+    let other = home.path().join("code");
+    fs::create_dir(&other).unwrap();
+    let roots = normalize_roots(&[inner.clone(), other.clone(), outer.clone()], home.path());
+    assert_eq!(roots, vec![other, outer]);
+}

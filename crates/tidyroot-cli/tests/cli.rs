@@ -439,3 +439,51 @@ kind = { type = "versioned", parents = ["~/vers"], keep = "newest" }
     assert!(stdout.contains("Остаётся: tool-2.0"), "{stdout}");
     assert!(home.path().join("vers/tool-1.0/blob").exists());
 }
+
+#[test]
+fn clean_prompt_lists_every_path() {
+    let home = tempfile::tempdir().unwrap();
+    let ext = home.path().join("ext");
+    for d in ["used-1.0", "old-0.9", "older-0.8"] {
+        fs::create_dir_all(ext.join(d)).unwrap();
+        fs::write(ext.join(d).join("blob"), vec![7u8; 1 << 16]).unwrap();
+    }
+    fs::write(
+        ext.join(".obsolete"),
+        r#"{"old-0.9":true,"older-0.8":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        ext.join("extensions.json"),
+        r#"[{"relativeLocation":"used-1.0"}]"#,
+    )
+    .unwrap();
+    let rules = home.path().join(".config/tidyroot/rules.d");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(
+        rules.join("x.toml"),
+        r#"[[rule]]
+id = "exts"
+category = "ide_editors"
+risk = "green"
+title = { en = "Old extensions" }
+description = { en = "d" }
+after_delete = { en = "a" }
+kind = { type = "vscode_obsolete", extensions_dir = "~/ext" }
+"#,
+    )
+    .unwrap();
+    let out = tidyroot(home.path())
+        .args(["clean", "exts:ext", "--lang", "en"])
+        .write_stdin("n\n")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    for d in ["old-0.9", "older-0.8"] {
+        let line = format!("      {}", ext.join(d).display());
+        assert!(stdout.lines().any(|l| l == line), "{d} missing: {stdout}");
+    }
+    assert!(!stdout.contains("used-1.0"), "{stdout}");
+    assert!(ext.join("old-0.9/blob").exists());
+}

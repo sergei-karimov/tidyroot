@@ -1,6 +1,7 @@
 //! Git worktrees strategy. A worktree is offered only when nothing in it can be lost:
 //! every uncertain or failed check omits the worktree (fail closed).
 
+use crate::config::normalize_roots;
 use crate::env::Env;
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
 use crate::i18n::{Lang, Localized, never, unknown};
@@ -402,7 +403,7 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         });
     };
     let mut seen = HashSet::new();
-    for repo in find_repos(&ctx.config.project_roots) {
+    for repo in find_repos(&normalize_roots(&ctx.config.project_roots, env.home())) {
         let worktrees = match list_worktrees(env, &repo) {
             Ok(w) => w,
             Err(e) => {
