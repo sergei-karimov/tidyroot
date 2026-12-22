@@ -1178,15 +1178,92 @@ fn indexed_never_used_old_app_is_unused() {
     assert_eq!(found[0].detail[0].get(Lang::En), "Last used: never");
     assert_eq!(found[0].last_modified, None);
     assert_eq!(revalidate_with(&found[0], &r, &env), Ok(()));
-    // The bundle's own indexing was read through `Env::run`.
+    // The bundle's own indexing and date added were read through `Env::run`.
     let app_s = app.to_str().unwrap();
+    let runs = env.runs();
+    let ran = |program: &str, args: &[&str]| {
+        runs.iter()
+            .any(|run| run.program == program && run.args == args)
+    };
     assert!(
-        env.runs().iter().any(|run| run.program == "/usr/bin/mdls"
-            && run.args.iter().any(|a| a == "kMDItemContentTypeTree")
-            && run.args.last().is_some_and(|a| a == app_s)),
-        "{:?}",
-        env.runs()
+        ran(
+            MDFIND,
+            &[
+                "-onlyin",
+                apps.path().to_str().unwrap(),
+                "kMDItemFSName == \"GoLand.app\""
+            ]
+        ),
+        "{runs:?}"
     );
+    assert!(
+        ran(MDLS, &["-raw", "-name", "kMDItemDateAdded", app_s]),
+        "{runs:?}"
+    );
+}
+
+const MDFIND: &str = "/usr/bin/mdfind";
+const MDLS: &str = "/usr/bin/mdls";
+
+#[test]
+fn bundle_is_indexed_only_if_mdfind_lists_its_path() {
+    let r = rule(APP_RULE);
+    let failed = CmdOutput {
+        success: false,
+        stdout: String::new(),
+        stderr: "mdfind: error".into(),
+    };
+    // Nothing, only another bundle, only a path inside the bundle, a failure.
+    for case in 0..4 {
+        let (_h, apps, env) = app_setup(None);
+        let app = apps.path().join("GoLand.app");
+        let answer = match case {
+            0 => ok(""),
+            1 => ok(&format!("{}/Old/GoLand.app\n", apps.path().display())),
+            2 => ok(&format!("{}/Contents/GoLand.app\n", app.display())),
+            _ => failed.clone(),
+        };
+        let env = env.with_command(MDFIND, &[], answer.clone());
+        let (found, notices) = run_events(&r, &env);
+        assert!(found.is_empty(), "{answer:?}: {found:?}");
+        assert_eq!(notices.len(), 1, "{answer:?}: {notices:?}");
+    }
+    // Listed among other hits: indexed.
+    let (_h, apps, env) = app_setup(None);
+    let app = apps.path().join("GoLand.app");
+    let both = format!(
+        "{}/Old/GoLand.app\n{}\n",
+        apps.path().display(),
+        app.display()
+    );
+    let env = env.with_command(MDFIND, &[], ok(&both));
+    let (found, _) = run_events(&r, &env);
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
+fn bundle_name_with_quote_or_backslash_is_not_indexed() {
+    for name in ["Go\"Land.app", "Go\\Land.app"] {
+        let home = tempfile::tempdir().unwrap();
+        let apps = tempfile::tempdir().unwrap();
+        let app = mkbundle(apps.path(), name);
+        let toml_name = name.replace('\\', "\\\\").replace('"', "\\\"");
+        let r = rule(&format!(
+            r#"type = "unused_apps", apps = [{{ name = "G", bundle = "{toml_name}", leftovers = [] }}]"#
+        ));
+        let env = app_env(home.path(), INDEXING_ON)
+            .with_applications_dir(apps.path())
+            .with_last_use(&app, LastUsed::Never);
+        let (found, notices) = run_events(&r, &env);
+        assert!(found.is_empty(), "{name}: {found:?}");
+        assert_eq!(notices.len(), 1, "{name}: {notices:?}");
+        let mdfind: Vec<_> = env
+            .runs()
+            .into_iter()
+            .filter(|run| run.program == MDFIND)
+            .collect();
+        assert!(mdfind.is_empty(), "{name}: {mdfind:?}");
+    }
 }
 
 #[test]

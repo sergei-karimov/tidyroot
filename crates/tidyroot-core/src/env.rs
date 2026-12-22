@@ -217,25 +217,20 @@ pub(crate) fn run_command(mut cmd: Command) -> io::Result<CmdOutput> {
 /// Absolute, so a PATH without `/usr/bin` (GUI launches) cannot hide them.
 const MDLS: &str = "/usr/bin/mdls";
 const MDUTIL: &str = "/usr/bin/mdutil";
+const MDFIND: &str = "/usr/bin/mdfind";
 
 /// Last-use lookups for one scan (or one revalidation), each bundle read at
 /// most once. Spotlight's indexing state is read with `mdutil -s <volume>`
 /// through [`Env::run`], once per volume, the first time an app on that volume
-/// reports `(null)`. The bundle's own `kMDItemContentTypeTree` and
-/// `kMDItemDateAdded` are read with `mdls` through [`Env::run`].
+/// reports `(null)`; then whether Spotlight has indexed the bundle itself, with
+/// `mdfind`. The bundle's `kMDItemDateAdded` is read with `mdls`. All go
+/// through [`Env::run`].
 pub struct Spotlight<'a> {
     env: &'a dyn Env,
     /// An app added (installed) at most this long ago counts as recently used.
     recent: Duration,
     indexed: HashMap<PathBuf, bool>,
     seen: HashMap<PathBuf, LastUsed>,
-}
-
-/// What `mdls` says about a bundle itself.
-struct BundleAttrs {
-    /// Spotlight has indexed the bundle: its content type tree is not `(null)`.
-    indexed: bool,
-    added: Option<SystemTime>,
 }
 
 impl<'a> Spotlight<'a> {
@@ -250,8 +245,9 @@ impl<'a> Spotlight<'a> {
 
     /// The last use of `app`, a symlink read at its resolved target:
     /// - `Unknown` if the target cannot be resolved or Spotlight cannot answer;
-    /// - a `(null)` last use is `Never` only if Spotlight has indexed both the
-    ///   bundle itself and its volume, otherwise `Unknown`;
+    /// - a `(null)` last use is `Never` only if Spotlight indexes the volume and
+    ///   has indexed the bundle itself ([`Spotlight::bundle_indexed`]),
+    ///   otherwise `Unknown`;
     /// - an app added within `recent` before now counts as used when it was
     ///   added (`At(date_added)`), unless its last use is later.
     pub fn last_used(&mut self, app: &Path) -> LastUsed {
@@ -271,15 +267,10 @@ impl<'a> Spotlight<'a> {
             },
             _ => app.to_path_buf(),
         };
-        let raw = self.env.raw_app_last_used(&target);
-        if raw == LastUsed::Unknown {
-            return LastUsed::Unknown;
-        }
-        let attrs = self.bundle_attrs(&target);
-        let last = match raw {
+        let last = match self.env.raw_app_last_used(&target) {
             LastUsed::Never
-                if attrs.as_ref().is_some_and(|a| a.indexed)
-                    && volume_of(&target).is_some_and(|v| self.indexed(v)) =>
+                if volume_of(&target).is_some_and(|v| self.indexed(v))
+                    && self.bundle_indexed(&target) =>
             {
                 LastUsed::Never
             }
@@ -288,36 +279,39 @@ impl<'a> Spotlight<'a> {
         };
         let now = self.env.now();
         let recent = |t: SystemTime| now.duration_since(t).map_or(true, |age| age <= self.recent);
-        match (last, attrs.and_then(|a| a.added)) {
+        match (last, self.date_added(&target)) {
             (LastUsed::At(t), Some(added)) if added > t && recent(added) => LastUsed::At(added),
             (LastUsed::Never, Some(added)) if recent(added) => LastUsed::At(added),
             (last, _) => last,
         }
     }
 
-    /// `None` if `mdls` fails or its output cannot be read.
-    fn bundle_attrs(&self, app: &Path) -> Option<BundleAttrs> {
-        let args = [
-            "-raw",
-            "-name",
-            "kMDItemContentTypeTree",
-            "-name",
-            "kMDItemDateAdded",
-            app.to_str()?,
-        ];
-        let out = self.env.run(MDLS, &args, None).ok()?;
-        if !out.success {
-            return None;
-        }
-        // `-raw` with several names separates the values by NUL.
-        let [tree, added] = out.stdout.split('\0').collect::<Vec<_>>()[..] else {
-            return None;
+    /// True iff `mdfind -onlyin <parent> 'kMDItemFSName == "<name>"'` lists
+    /// exactly `app`'s path: Spotlight has indexed the bundle itself (`mdls`
+    /// alone cannot tell: it computes attributes of unindexed items from the
+    /// file system). A name with `"` or `\` is never indexed.
+    fn bundle_indexed(&self, app: &Path) -> bool {
+        let (Some(dir), Some(name), Some(path)) = (
+            app.parent().and_then(Path::to_str),
+            app.file_name().and_then(|n| n.to_str()),
+            app.to_str(),
+        ) else {
+            return false;
         };
-        let tree = tree.trim();
-        Some(BundleAttrs {
-            indexed: !tree.is_empty() && tree != "(null)",
-            added: parse_mdls_date(added),
-        })
+        if name.contains(['"', '\\']) {
+            return false;
+        }
+        let query = format!("kMDItemFSName == \"{name}\"");
+        self.env
+            .run(MDFIND, &["-onlyin", dir, &query], None)
+            .is_ok_and(|o| o.success && o.stdout.lines().any(|l| l == path))
+    }
+
+    /// `kMDItemDateAdded` of `app`; `None` if `(null)` or it cannot be read.
+    fn date_added(&self, app: &Path) -> Option<SystemTime> {
+        let args = ["-raw", "-name", "kMDItemDateAdded", app.to_str()?];
+        let out = self.env.run(MDLS, &args, None).ok()?;
+        out.success.then(|| parse_mdls_date(&out.stdout)).flatten()
     }
 
     fn indexed(&mut self, volume: PathBuf) -> bool {

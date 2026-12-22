@@ -85,8 +85,8 @@ impl FakeEnv {
         self
     }
 
-    /// Makes `mdls` report `kMDItemContentTypeTree` of `app` as `(null)`: Spotlight
-    /// has not indexed the bundle itself. Unset bundles are indexed.
+    /// Makes `mdfind -onlyin <parent> 'kMDItemFSName == "<name>"'` not list
+    /// `app`: Spotlight has not indexed the bundle itself. Unset bundles are listed.
     pub fn with_unindexed_bundle(mut self, app: &Path) -> Self {
         self.attrs_mut(app).indexed = false;
         self
@@ -144,8 +144,9 @@ impl FakeEnv {
 }
 
 const MDLS: &str = "/usr/bin/mdls";
+const MDFIND: &str = "/usr/bin/mdfind";
 
-/// What a [`FakeEnv`] `mdls` says about one bundle.
+/// What a [`FakeEnv`] Spotlight (`mdls`, `mdfind`) says about one bundle.
 #[derive(Clone, Copy)]
 struct BundleAttrs {
     indexed: bool,
@@ -162,36 +163,45 @@ impl Default for BundleAttrs {
 }
 
 impl FakeEnv {
-    /// Answers `mdls -raw -name kMDItemContentTypeTree -name kMDItemDateAdded <app>`
-    /// like the real one: the two values separated by a NUL.
+    fn attrs(&self, app: &Path) -> BundleAttrs {
+        self.bundle_attrs
+            .iter()
+            .find(|(a, _)| a == app)
+            .map_or_else(BundleAttrs::default, |(_, b)| *b)
+    }
+
+    /// Answers `mdls -raw -name kMDItemDateAdded <app>`.
     fn mdls(&self, args: &[&str]) -> Option<CmdOutput> {
-        let [
-            "-raw",
-            "-name",
-            "kMDItemContentTypeTree",
-            "-name",
-            "kMDItemDateAdded",
-            app,
-        ] = args
-        else {
+        let ["-raw", "-name", "kMDItemDateAdded", app] = args else {
             return None;
         };
-        let attrs = self
-            .bundle_attrs
-            .iter()
-            .find(|(a, _)| a == Path::new(app))
-            .map_or_else(BundleAttrs::default, |(_, b)| *b);
-        let tree = if attrs.indexed {
-            "(\n    \"com.apple.application-bundle\",\n    \"com.apple.package\"\n)"
-        } else {
-            "(null)"
+        let added = self.attrs(Path::new(app)).added;
+        Some(ok(added.map_or_else(|| "(null)".to_string(), mdls_date)))
+    }
+
+    /// Answers `mdfind -onlyin <dir> 'kMDItemFSName == "<name>"'`: lists
+    /// `<dir>/<name>` unless it was registered with `with_unindexed_bundle`.
+    fn mdfind(&self, args: &[&str]) -> Option<CmdOutput> {
+        let ["-onlyin", dir, query] = args else {
+            return None;
         };
-        let added = attrs.added.map_or_else(|| "(null)".to_string(), mdls_date);
-        Some(CmdOutput {
-            success: true,
-            stdout: format!("{tree}\0{added}"),
-            stderr: String::new(),
-        })
+        let name = query
+            .strip_prefix("kMDItemFSName == \"")?
+            .strip_suffix('"')?;
+        let app = Path::new(dir).join(name);
+        Some(ok(if self.attrs(&app).indexed {
+            format!("{}\n", app.display())
+        } else {
+            String::new()
+        }))
+    }
+}
+
+fn ok(stdout: String) -> CmdOutput {
+    CmdOutput {
+        success: true,
+        stdout,
+        stderr: String::new(),
     }
 }
 
@@ -241,9 +251,12 @@ impl Env for FakeEnv {
         }) {
             return Ok(out.clone());
         }
-        if program == MDLS
-            && let Some(out) = self.mdls(args)
-        {
+        let spotlight = match program {
+            MDLS => self.mdls(args),
+            MDFIND => self.mdfind(args),
+            _ => None,
+        };
+        if let Some(out) = spotlight {
             return Ok(out);
         }
         if program == "git" {
