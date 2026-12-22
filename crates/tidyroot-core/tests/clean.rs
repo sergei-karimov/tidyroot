@@ -2465,6 +2465,43 @@ fn escaped_path_elsewhere_does_not_block() {
 }
 
 #[test]
+fn caret_escaped_path_blocks_its_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("tool");
+    blob(&target.join("sub/x"), 4096);
+    // lsof prints a control character as `^A`, with no backslash.
+    let lsof = format!("p42\nn{}/tool/sub/a^Ab\n", home.path().display());
+    let env = FakeEnv::new(home.path()).with_command(LSOF, &[], out(true, &lsof, ""));
+    let open = open_files(&env).unwrap();
+    assert!(open.files.is_empty(), "{open:?}");
+    assert_eq!(open.unreadable, vec![home.path().join("tool/sub")]);
+    let cat = rules(&paths_rule("c", "~/tool", ""));
+    let cfg = Config::default_for(home.path());
+    let f = finding("c:tool", "c", trash_action(&[&target]), 4096);
+    let r = run(&[f], &cat, &env, &cfg, true);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::ProcessCheckUnavailable)]
+    );
+    assert!(target.exists());
+}
+
+#[test]
+fn caret_elsewhere_does_not_block() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("a/tool");
+    blob(&target, 4096);
+    let lsof = format!("p42\nn{}/b/x^Ay\n", home.path().display());
+    let env = FakeEnv::new(home.path()).with_command(LSOF, &[], out(true, &lsof, ""));
+    let cat = rules(&paths_rule("c", "~/a/tool", ""));
+    let cfg = Config::default_for(home.path());
+    let f = finding("c:tool", "c", trash_action(&[&target]), 4096);
+    let r = run(&[f], &cat, &env, &cfg, true);
+    assert!(r.report.skipped.is_empty(), "{:?}", r.report.skipped);
+    assert!(!target.exists());
+}
+
+#[test]
 fn escaped_path_inside_finding_blocks() {
     let home = tempfile::tempdir().unwrap();
     let target = home.path().join("tool");

@@ -83,14 +83,14 @@ pub struct OpenFiles {
     pub files: Vec<(u32, PathBuf)>,
     /// For each name lsof escaped (its real path is unknown): the folder that
     /// surely contains it, the name cut back to the last `/` before its first
-    /// `\`. `/` when the escape is in the first component.
+    /// `\` or `^`. `/` when the escape is in the first component.
     pub unreadable: Vec<PathBuf>,
 }
 
 /// Files open by running processes, from one `/usr/sbin/lsof -n -P -F pn` call
 /// run in a UTF-8 locale.
 ///
-/// Only absolute `n` paths are kept. A name lsof escaped (any `\` in it) is
+/// Only absolute `n` paths are kept. A name lsof escaped (any `\` or `^` in it) is
 /// recorded only as the folder that contains it, see [`OpenFiles::unreadable`].
 /// A non-zero exit with output is normal for lsof (permission noise); a spawn
 /// failure, empty output or a malformed record is an error, so callers fail closed.
@@ -115,9 +115,11 @@ pub fn open_files(env: &dyn Env) -> io::Result<OpenFiles> {
             if !Path::new(name).is_absolute() {
                 continue;
             }
-            match name.split_once('\\') {
-                Some((head, _)) => {
-                    // `head` starts with `/`, so a `/` is always found.
+            // lsof escapes with `\xNN` (bytes) or `^X` (control characters).
+            match name.find(['\\', '^']) {
+                Some(at) => {
+                    // The head starts with `/`, so a `/` is always found.
+                    let head = &name[..at];
                     let dir = &head[..head.rfind('/').unwrap_or(0)];
                     open.unreadable
                         .push(PathBuf::from(if dir.is_empty() { "/" } else { dir }));
