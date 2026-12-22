@@ -167,6 +167,35 @@ fn ds_store_in_profiles_does_not_block_rule() {
 }
 
 #[test]
+fn symlinked_profile_blocks_rule() {
+    for target in ["real-profile", "missing-profile"] {
+        let (h, env) = vscode_setup(Some(MANIFEST), Some(r#"{"a-1.0":true}"#));
+        // A profile kept elsewhere that still uses a-1.0.
+        let real = h.path().join("real-profile");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(
+            real.join("extensions.json"),
+            r#"[{"relativeLocation":"a-1.0"}]"#,
+        )
+        .unwrap();
+        let profiles = h
+            .path()
+            .join("Library/Application Support/Code/User/profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        std::os::unix::fs::symlink(h.path().join(target), profiles.join("p1")).unwrap();
+        let (found, notices) = vscode_events(&env);
+        assert!(found.is_empty(), "{target}: {found:?}");
+        assert_eq!(notices.len(), 1, "{target}");
+        assert!(notices[0].ru.is_some() && notices[0].et.is_some());
+        let ext = h.path().join(".vscode/extensions");
+        assert!(
+            !vscode::owns_path(&rule(VS), &ext.join("a-1.0"), h.path()),
+            "{target}"
+        );
+    }
+}
+
+#[test]
 fn profile_dir_without_extensions_json_references_nothing() {
     let (h, env) = vscode_setup(Some(MANIFEST), Some(r#"{"a-1.0":true}"#));
     let p = h

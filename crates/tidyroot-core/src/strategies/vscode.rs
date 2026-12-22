@@ -34,8 +34,9 @@ fn profiles_dir(home: &Path) -> std::path::PathBuf {
 
 /// Names referenced by the default `extensions.json` in `dir` and by every
 /// profile's `extensions.json`. `None` when any list that exists cannot be read
-/// or parsed, or the default list is missing. A missing profiles directory, or a
-/// profile without a list, contributes nothing.
+/// or parsed, a profile entry is a symlink, or the default list is missing. A
+/// missing profiles directory, a stray file, or a profile without a list
+/// contributes nothing.
 fn referenced(dir: &Path, home: &Path) -> Option<HashSet<String>> {
     let mut all = referenced_in(&dir.join("extensions.json"))?;
     let profiles = profiles_dir(home);
@@ -46,8 +47,14 @@ fn referenced(dir: &Path, home: &Path) -> Option<HashSet<String>> {
     };
     for entry in entries {
         let profile = entry.ok()?.path();
-        // Stray files (`.DS_Store`) are not profiles; symlinks are not followed.
-        if !std::fs::symlink_metadata(&profile).ok()?.is_dir() {
+        let ty = std::fs::symlink_metadata(&profile).ok()?.file_type();
+        // A symlinked profile is not followed, so its references are unknown:
+        // block the rule (fail closed).
+        if ty.is_symlink() {
+            return None;
+        }
+        // Stray files (`.DS_Store`) are not profiles.
+        if !ty.is_dir() {
             continue;
         }
         let list = profile.join("extensions.json");
