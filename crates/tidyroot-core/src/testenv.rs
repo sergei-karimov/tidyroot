@@ -1,6 +1,7 @@
 //! In-memory `Env` for tests.
 
 use crate::env::{CmdOutput, Env, LastUsed, ProcessInfo, run_command};
+use crate::strategies::worktrees::format_date;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +24,7 @@ pub struct FakeEnv {
     processes: Mutex<Vec<ProcessInfo>>,
     process_error: bool,
     last_used: Vec<(PathBuf, LastUsed)>,
+    bundle_attrs: Vec<(PathBuf, BundleAttrs)>,
     now: Option<SystemTime>,
     applications_dirs: Vec<PathBuf>,
     vars: Vec<(String, String)>,
@@ -38,6 +40,7 @@ impl FakeEnv {
             processes: Mutex::new(Vec::new()),
             process_error: false,
             last_used: Vec::new(),
+            bundle_attrs: Vec::new(),
             now: None,
             applications_dirs: Vec::new(),
             vars: Vec::new(),
@@ -82,6 +85,31 @@ impl FakeEnv {
         self
     }
 
+    /// Makes `mdls` report `kMDItemContentTypeTree` of `app` as `(null)`: Spotlight
+    /// has not indexed the bundle itself. Unset bundles are indexed.
+    pub fn with_unindexed_bundle(mut self, app: &Path) -> Self {
+        self.attrs_mut(app).indexed = false;
+        self
+    }
+
+    /// Sets the `kMDItemDateAdded` `mdls` reports for `app`; unset bundles give `(null)`.
+    pub fn with_date_added(mut self, app: &Path, t: SystemTime) -> Self {
+        self.attrs_mut(app).added = Some(t);
+        self
+    }
+
+    fn attrs_mut(&mut self, app: &Path) -> &mut BundleAttrs {
+        let i = match self.bundle_attrs.iter().position(|(a, _)| a == app) {
+            Some(i) => i,
+            None => {
+                self.bundle_attrs
+                    .push((app.to_path_buf(), BundleAttrs::default()));
+                self.bundle_attrs.len() - 1
+            }
+        };
+        &mut self.bundle_attrs[i].1
+    }
+
     pub fn with_now(mut self, t: SystemTime) -> Self {
         self.now = Some(t);
         self
@@ -113,6 +141,67 @@ impl FakeEnv {
             exe: exe.into(),
         });
     }
+}
+
+const MDLS: &str = "/usr/bin/mdls";
+
+/// What a [`FakeEnv`] `mdls` says about one bundle.
+#[derive(Clone, Copy)]
+struct BundleAttrs {
+    indexed: bool,
+    added: Option<SystemTime>,
+}
+
+impl Default for BundleAttrs {
+    fn default() -> Self {
+        BundleAttrs {
+            indexed: true,
+            added: None,
+        }
+    }
+}
+
+impl FakeEnv {
+    /// Answers `mdls -raw -name kMDItemContentTypeTree -name kMDItemDateAdded <app>`
+    /// like the real one: the two values separated by a NUL.
+    fn mdls(&self, args: &[&str]) -> Option<CmdOutput> {
+        let [
+            "-raw",
+            "-name",
+            "kMDItemContentTypeTree",
+            "-name",
+            "kMDItemDateAdded",
+            app,
+        ] = args
+        else {
+            return None;
+        };
+        let attrs = self
+            .bundle_attrs
+            .iter()
+            .find(|(a, _)| a == Path::new(app))
+            .map_or_else(BundleAttrs::default, |(_, b)| *b);
+        let tree = if attrs.indexed {
+            "(\n    \"com.apple.application-bundle\",\n    \"com.apple.package\"\n)"
+        } else {
+            "(null)"
+        };
+        let added = attrs.added.map_or_else(|| "(null)".to_string(), mdls_date);
+        Some(CmdOutput {
+            success: true,
+            stdout: format!("{tree}\0{added}"),
+            stderr: String::new(),
+        })
+    }
+}
+
+/// `YYYY-MM-DD HH:MM:SS +0000`, as `mdls -raw` prints dates.
+fn mdls_date(t: SystemTime) -> String {
+    let secs = t
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (h, m, s) = (secs % 86400 / 3600, secs % 3600 / 60, secs % 60);
+    format!("{} {h:02}:{m:02}:{s:02} +0000", format_date(t))
 }
 
 impl Env for FakeEnv {
@@ -151,6 +240,11 @@ impl Env for FakeEnv {
                 && prefix.iter().zip(args).all(|(a, b)| a == b)
         }) {
             return Ok(out.clone());
+        }
+        if program == MDLS
+            && let Some(out) = self.mdls(args)
+        {
+            return Ok(out);
         }
         if program == "git" {
             let mut cmd = Command::new("git");

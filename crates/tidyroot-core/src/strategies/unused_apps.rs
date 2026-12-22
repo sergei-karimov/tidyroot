@@ -112,11 +112,12 @@ struct Survey<'a> {
 }
 
 impl<'a> Survey<'a> {
-    fn new(env: &'a dyn Env) -> Self {
+    /// `limit`: an app added this recently counts as recently used.
+    fn new(env: &'a dyn Env, limit: Duration) -> Self {
         Survey {
             env,
             dirs: env.applications_dirs(),
-            spotlight: Spotlight::new(env),
+            spotlight: Spotlight::new(env, limit),
             ids: HashMap::new(),
             installed: None,
             running: None,
@@ -253,11 +254,14 @@ fn find_copies<'a>(apps: &'a [AppSpec], survey: &mut Survey) -> Vec<AppCopy<'a>>
     copies
 }
 
-/// The offer for each copy (`None`: not offered). Copies sharing a bundle id
-/// are one group; a copy whose id cannot be read is its own group, and keeps
-/// the shared data only if no other copy has the same bundle name. A copy also
-/// leaves the shared data out if a bundle outside the rule's copies may be the
-/// same app and is live ([`Survey::other_bundle_is_live`]).
+/// The offer for each copy (`None`: not offered). Copies of the same bundle
+/// name are one group whatever their ids, and so are copies sharing a readable
+/// bundle id: a copy may hold the shared data only if every other copy in its
+/// groups is unused (known and past the threshold). Within a name group the
+/// first unblocked offered copy holds it. A copy also leaves the shared data
+/// out if a bundle outside the rule's copies may be the same app and is live
+/// ([`Survey::other_bundle_is_live`]). A symlinked copy is never offered, but
+/// its last use (that of its target) counts like any other copy's.
 fn offers(
     copies: &[AppCopy],
     home: &Path,
@@ -277,15 +281,13 @@ fn offers(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let mut others = copies.iter().enumerate().filter(|(j, _)| *j != i);
             let same_name = |o: &AppCopy| o.app.bundle == c.app.bundle;
-            let same_group = |o: &AppCopy| c.id.is_some() && o.id == c.id;
-            match c.id {
-                Some(_) => others.all(|(_, o)| {
-                    (!same_group(o) || is_unused(o.last_used)) && !(same_name(o) && o.id.is_none())
-                }),
-                None => others.all(|(_, o)| !same_name(o)),
-            }
+            let same_id = |o: &AppCopy| c.id.is_some() && o.id == c.id;
+            copies
+                .iter()
+                .enumerate()
+                .filter(|(j, o)| *j != i && (same_name(o) || same_id(o)))
+                .all(|(_, o)| is_unused(o.last_used))
         })
         .collect();
     // Only copies that could hold the shared data look further: it costs reads.
@@ -303,24 +305,19 @@ fn offers(
             if !offered[i] {
                 return None;
             }
-            // Offered copies of the same app in the same group. The first unblocked
-            // one holds the shared data (the first one, if all are blocked), so the
-            // data never rides on a blocked finding while an unblocked one exists.
+            // Offered copies of the same bundle name. The first unblocked one holds
+            // the shared data (the first one, if all are blocked), so the data never
+            // rides on a blocked finding while an unblocked one exists.
             let peers: Vec<usize> = (0..copies.len())
-                .filter(|&j| {
-                    j == i
-                        || (offered[j]
-                            && c.id.is_some()
-                            && copies[j].id == c.id
-                            && copies[j].app.bundle == c.app.bundle)
-                })
+                .filter(|&j| j == i || (offered[j] && copies[j].app.bundle == c.app.bundle))
                 .collect();
             let holder = peers
                 .iter()
                 .copied()
                 .find(|&j| blocked[j].is_none())
                 .unwrap_or(peers[0]);
-            let shared = if !safe[i] {
+            // A holder that may not take the data leaves it out for the whole group.
+            let shared = if !safe[i] || !safe[holder] {
                 Shared::LeftOut
             } else if holder != i {
                 Shared::WithOther
@@ -399,7 +396,7 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         return;
     };
     let home = ctx.env.home();
-    let mut survey = Survey::new(ctx.env);
+    let mut survey = Survey::new(ctx.env, limit(ctx));
     let dirs = survey.dirs.clone();
     let copies = find_copies(apps, &mut survey);
     let offers = offers(
@@ -496,7 +493,7 @@ pub fn revalidate(
     let [bundle] = bundles[..] else {
         return Some(BlockReason::ChangedSinceScan);
     };
-    let mut survey = Survey::new(ctx.env);
+    let mut survey = Survey::new(ctx.env, limit(ctx));
     let copies = find_copies(apps, &mut survey);
     let offers = offers(
         &copies,

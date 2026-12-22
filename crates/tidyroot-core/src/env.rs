@@ -24,9 +24,9 @@ pub struct ProcessInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastUsed {
     At(SystemTime),
-    /// No use recorded. From [`Spotlight::last_used`] this means the volume is
-    /// indexed; a raw [`Env::raw_app_last_used`] value says only that `mdls`
-    /// returned `(null)`.
+    /// No use recorded. From [`Spotlight::last_used`] this means Spotlight has
+    /// indexed the bundle and its volume; a raw [`Env::raw_app_last_used`]
+    /// value says only that `mdls` returned `(null)`.
     Never,
     /// Spotlight could not answer: a failed call, unparsable output, or no indexing.
     Unknown,
@@ -218,29 +218,106 @@ pub(crate) fn run_command(mut cmd: Command) -> io::Result<CmdOutput> {
 const MDLS: &str = "/usr/bin/mdls";
 const MDUTIL: &str = "/usr/bin/mdutil";
 
-/// Last-use lookups for one scan (or one revalidation). Spotlight's indexing
-/// state is read with `mdutil -s <volume>` through [`Env::run`], once per volume,
-/// the first time an app on that volume reports `(null)`.
+/// Last-use lookups for one scan (or one revalidation), each bundle read at
+/// most once. Spotlight's indexing state is read with `mdutil -s <volume>`
+/// through [`Env::run`], once per volume, the first time an app on that volume
+/// reports `(null)`. The bundle's own `kMDItemContentTypeTree` and
+/// `kMDItemDateAdded` are read with `mdls` through [`Env::run`].
 pub struct Spotlight<'a> {
     env: &'a dyn Env,
+    /// An app added (installed) at most this long ago counts as recently used.
+    recent: Duration,
     indexed: HashMap<PathBuf, bool>,
+    seen: HashMap<PathBuf, LastUsed>,
+}
+
+/// What `mdls` says about a bundle itself.
+struct BundleAttrs {
+    /// Spotlight has indexed the bundle: its content type tree is not `(null)`.
+    indexed: bool,
+    added: Option<SystemTime>,
 }
 
 impl<'a> Spotlight<'a> {
-    pub fn new(env: &'a dyn Env) -> Self {
+    pub fn new(env: &'a dyn Env, recent: Duration) -> Self {
         Spotlight {
             env,
+            recent,
             indexed: HashMap::new(),
+            seen: HashMap::new(),
         }
     }
 
-    /// `Never` only if Spotlight indexes the app's volume; otherwise `Unknown`.
+    /// The last use of `app`, a symlink read at its resolved target:
+    /// - `Unknown` if the target cannot be resolved or Spotlight cannot answer;
+    /// - a `(null)` last use is `Never` only if Spotlight has indexed both the
+    ///   bundle itself and its volume, otherwise `Unknown`;
+    /// - an app added within `recent` before now counts as used when it was
+    ///   added (`At(date_added)`), unless its last use is later.
     pub fn last_used(&mut self, app: &Path) -> LastUsed {
-        match self.env.raw_app_last_used(app) {
-            LastUsed::Never if volume_of(app).is_some_and(|v| self.indexed(v)) => LastUsed::Never,
-            LastUsed::Never => LastUsed::Unknown,
-            other => other,
+        if let Some(l) = self.seen.get(app) {
+            return *l;
         }
+        let l = self.read(app);
+        self.seen.insert(app.to_path_buf(), l);
+        l
+    }
+
+    fn read(&mut self, app: &Path) -> LastUsed {
+        let target = match std::fs::symlink_metadata(app) {
+            Ok(m) if m.file_type().is_symlink() => match std::fs::canonicalize(app) {
+                Ok(t) => t,
+                Err(_) => return LastUsed::Unknown,
+            },
+            _ => app.to_path_buf(),
+        };
+        let raw = self.env.raw_app_last_used(&target);
+        if raw == LastUsed::Unknown {
+            return LastUsed::Unknown;
+        }
+        let attrs = self.bundle_attrs(&target);
+        let last = match raw {
+            LastUsed::Never
+                if attrs.as_ref().is_some_and(|a| a.indexed)
+                    && volume_of(&target).is_some_and(|v| self.indexed(v)) =>
+            {
+                LastUsed::Never
+            }
+            LastUsed::Never | LastUsed::Unknown => return LastUsed::Unknown,
+            at @ LastUsed::At(_) => at,
+        };
+        let now = self.env.now();
+        let recent = |t: SystemTime| now.duration_since(t).map_or(true, |age| age <= self.recent);
+        match (last, attrs.and_then(|a| a.added)) {
+            (LastUsed::At(t), Some(added)) if added > t && recent(added) => LastUsed::At(added),
+            (LastUsed::Never, Some(added)) if recent(added) => LastUsed::At(added),
+            (last, _) => last,
+        }
+    }
+
+    /// `None` if `mdls` fails or its output cannot be read.
+    fn bundle_attrs(&self, app: &Path) -> Option<BundleAttrs> {
+        let args = [
+            "-raw",
+            "-name",
+            "kMDItemContentTypeTree",
+            "-name",
+            "kMDItemDateAdded",
+            app.to_str()?,
+        ];
+        let out = self.env.run(MDLS, &args, None).ok()?;
+        if !out.success {
+            return None;
+        }
+        // `-raw` with several names separates the values by NUL.
+        let [tree, added] = out.stdout.split('\0').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let tree = tree.trim();
+        Some(BundleAttrs {
+            indexed: !tree.is_empty() && tree != "(null)",
+            added: parse_mdls_date(added),
+        })
     }
 
     fn indexed(&mut self, volume: PathBuf) -> bool {

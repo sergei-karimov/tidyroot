@@ -635,12 +635,13 @@ fn unknown_copy_that_is_not_offerable_emits_no_notice() {
     let home = tempfile::tempdir().unwrap();
     let apps = tempfile::tempdir().unwrap();
     let real = tempfile::tempdir().unwrap();
-    let target = mkapp(real.path());
+    // A symlinked copy is read at its resolved target.
+    let target = fs::canonicalize(mkapp(real.path())).unwrap();
     let link = apps.path().join("GoLand.app");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let env = app_env(home.path(), INDEXING_ON)
         .with_applications_dir(apps.path())
-        .with_last_use(&link, LastUsed::Unknown);
+        .with_last_use(&target, LastUsed::Unknown);
     let (found, notices) = run_events(&rule(APP_RULE), &env);
     assert!(found.is_empty(), "{found:?}");
     assert!(notices.is_empty(), "{notices:?}");
@@ -1043,4 +1044,164 @@ fn own_id_unreadable_and_name_matched_live_bundle_keeps_shared_data() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(only_bundle(&found[0], &app), "{found:?}");
     assert!(left_out_note(&found[0]));
+}
+
+// ---------- same-name copies, symlinked copies, unindexed bundles ----------
+
+#[test]
+fn same_name_copy_with_other_id_protects_shared_data() {
+    // Two `GoLand.app` copies under different ids (say, a repackaged build):
+    // still one app by name, so the old copy must not take the shared data.
+    let old = LastUsed::At(now() - DAY * OLD_DAYS);
+    let live = LastUsed::At(now() - DAY);
+    let (_h, dirs, env) = two_copies(old, live, [Some(GOLAND_ID), Some("com.example.goland")]);
+    let r = rule(APP_RULE);
+    let (found, _) = run_events(&r, &env);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        only_bundle(&found[0], &dirs[0].path().join("GoLand.app")),
+        "{found:?}"
+    );
+    assert!(left_out_note(&found[0]), "{:?}", found[0].detail);
+    assert_eq!(revalidate_with(&found[0], &r, &env), Ok(()));
+}
+
+#[test]
+fn same_name_copies_with_other_ids_all_unused_share_data_once() {
+    let old = LastUsed::At(now() - DAY * OLD_DAYS);
+    let (home, dirs, env) = two_copies(old, old, [Some(GOLAND_ID), Some("com.example.goland")]);
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(
+        with_shared(&found[0], home.path(), &dirs[0].path().join("GoLand.app")),
+        "{found:?}"
+    );
+    assert!(
+        only_bundle(&found[1], &dirs[1].path().join("GoLand.app")),
+        "{found:?}"
+    );
+    assert!(has_note(&found[1], with_other()), "{:?}", found[1].detail);
+}
+
+#[test]
+fn symlinked_live_copy_protects_shared_data() {
+    let (_h, _apps, app, env) = old_goland();
+    let other_dir = tempfile::tempdir().unwrap();
+    let real = tempfile::tempdir().unwrap();
+    // Canonical, as the link resolves (`/var` is itself a link to `/private/var`).
+    let target = fs::canonicalize(mkapp(real.path())).unwrap();
+    let link = other_dir.path().join("GoLand.app");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    // The last use is recorded on the target, not on the link.
+    let env = with_bundle_id(
+        env.with_applications_dir(other_dir.path())
+            .with_last_used(&target, now() - DAY),
+        &link,
+        GOLAND_ID,
+    );
+    let r = rule(APP_RULE);
+    let (found, _) = run_events(&r, &env);
+    // The link itself is never offered.
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(only_bundle(&found[0], &app), "{found:?}");
+    assert!(left_out_note(&found[0]), "{:?}", found[0].detail);
+    assert_eq!(revalidate_with(&found[0], &r, &env), Ok(()));
+}
+
+#[test]
+fn dangling_symlinked_copy_is_unknown_and_protects_shared_data() {
+    let (_h, _apps, app, env) = old_goland();
+    let other_dir = tempfile::tempdir().unwrap();
+    let link = other_dir.path().join("GoLand.app");
+    std::os::unix::fs::symlink(other_dir.path().join("gone/GoLand.app"), &link).unwrap();
+    // Its id is canned, so only its unresolvable target makes it unknown.
+    let env = with_bundle_id(
+        env.with_applications_dir(other_dir.path()),
+        &link,
+        GOLAND_ID,
+    );
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(only_bundle(&found[0], &app), "{found:?}");
+    assert!(left_out_note(&found[0]), "{:?}", found[0].detail);
+}
+
+#[test]
+fn null_last_use_on_unindexed_bundle_is_unknown() {
+    // The volume is indexed, but Spotlight has not indexed this bundle.
+    let (_h, apps, env) = app_setup(None);
+    let app = apps.path().join("GoLand.app");
+    let r = rule(APP_RULE);
+    let (found, _) = run_events(&r, &env);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let env = env.with_unindexed_bundle(&app);
+    let (none, notices) = run_events(&r, &env);
+    assert!(none.is_empty(), "{none:?}");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        revalidate_with(&found[0], &r, &env),
+        Err(SkipReason::Blocked(BlockReason::NoAccess))
+    );
+}
+
+#[test]
+fn recently_added_app_is_not_unused() {
+    let r = rule(APP_RULE);
+    // Never used, or used long ago, but added (installed) recently.
+    for last in [None, Some(u64::from(OLD_DAYS))] {
+        let (_h, apps, env) = app_setup(last);
+        let app = apps.path().join("GoLand.app");
+        let (found, _) = run_events(&r, &env);
+        assert_eq!(found.len(), 1, "{last:?}: {found:?}");
+        let env = env.with_date_added(&app, now() - DAY * 5);
+        let (none, notices) = run_events(&r, &env);
+        assert!(none.is_empty(), "{last:?}: {none:?}");
+        assert!(notices.is_empty(), "{last:?}: {notices:?}");
+        assert_eq!(
+            revalidate_with(&found[0], &r, &env),
+            Err(SkipReason::Blocked(BlockReason::ChangedSinceScan))
+        );
+    }
+}
+
+#[test]
+fn indexed_never_used_old_app_is_unused() {
+    let (home, apps, env) = app_setup(None);
+    let app = apps.path().join("GoLand.app");
+    let env = env.with_date_added(&app, now() - DAY * OLD_DAYS);
+    let r = rule(APP_RULE);
+    let (found, notices) = run_events(&r, &env);
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(with_shared(&found[0], home.path(), &app), "{found:?}");
+    // An old date added does not stand in for the last use.
+    assert_eq!(found[0].detail[0].get(Lang::En), "Last used: never");
+    assert_eq!(found[0].last_modified, None);
+    assert_eq!(revalidate_with(&found[0], &r, &env), Ok(()));
+    // The bundle's own indexing was read through `Env::run`.
+    let app_s = app.to_str().unwrap();
+    assert!(
+        env.runs().iter().any(|run| run.program == "/usr/bin/mdls"
+            && run.args.iter().any(|a| a == "kMDItemContentTypeTree")
+            && run.args.last().is_some_and(|a| a == app_s)),
+        "{:?}",
+        env.runs()
+    );
+}
+
+#[test]
+fn holder_that_must_leave_shared_data_out_leaves_it_out_for_its_group() {
+    // Both old `GoLand.app` copies are offered; a live bundle under the first
+    // copy's id keeps the first from taking the data. The second must not then
+    // claim the data goes with the first.
+    let old = LastUsed::At(now() - DAY * OLD_DAYS);
+    let (_h, dirs, env) = two_copies(old, old, [Some(GOLAND_ID), Some("com.example.goland")]);
+    let other = mkbundle(dirs[0].path(), "Other.app");
+    let env = with_bundle_id(env.with_last_used(&other, now() - DAY), &other, GOLAND_ID);
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    assert_eq!(found.len(), 2, "{found:?}");
+    for (f, d) in found.iter().zip(&dirs) {
+        assert!(only_bundle(f, &d.path().join("GoLand.app")), "{found:?}");
+        assert!(left_out_note(f), "{:?}", f.detail);
+    }
 }
