@@ -27,7 +27,7 @@ fn builtin_ids_unique() {
     let rules = Catalog::builtin().rules;
     let ids: HashSet<_> = rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids.len(), rules.len());
-    assert_eq!(rules.len(), 23);
+    assert_eq!(rules.len(), 24);
 }
 
 #[test]
@@ -44,6 +44,7 @@ fn expected_rule_ids_present() {
         "pub-cache",
         "homebrew",
         "jetbrains-old-versions",
+        "jetbrains-old-settings",
         "unused-ides",
         "vscode-old-extensions",
         "vscode-caches",
@@ -60,6 +61,30 @@ fn expected_rule_ids_present() {
     ] {
         assert!(catalog.get(id).is_some(), "{id}");
     }
+}
+
+#[test]
+fn jetbrains_support_folders_are_yellow() {
+    let rules = Catalog::builtin().rules;
+    for r in &rules {
+        if let Kind::Versioned { parents, .. } = &r.kind
+            && parents
+                .iter()
+                .any(|p| p.contains("Application Support/JetBrains"))
+        {
+            assert_eq!(r.risk, Risk::Yellow, "{}", r.id);
+        }
+    }
+    let settings = rules
+        .iter()
+        .find(|r| r.id == "jetbrains-old-settings")
+        .unwrap();
+    assert_eq!(settings.risk, Risk::Yellow);
+    let old = rules
+        .iter()
+        .find(|r| r.id == "jetbrains-old-versions")
+        .unwrap();
+    assert_eq!(old.risk, Risk::Green);
 }
 
 #[test]
@@ -106,7 +131,7 @@ fn group_by_regexes_compile() {
             found += 1;
         }
     }
-    assert_eq!(found, 1);
+    assert_eq!(found, 2);
 }
 
 #[test]
@@ -118,6 +143,8 @@ fn rule_risks_and_running_apps_follow_the_table() {
     assert_eq!(risk("build-artifacts"), Risk::Yellow);
     assert_eq!(risk("claude-vm-bundle"), Risk::Yellow);
     assert_eq!(risk("gradle-caches"), Risk::Green);
+    assert_eq!(risk("jetbrains-old-versions"), Risk::Green);
+    assert_eq!(risk("jetbrains-old-settings"), Risk::Yellow);
     assert_eq!(
         c.get("codex-caches").unwrap().running_apps,
         vec!["ChatGPT", "Codex"]

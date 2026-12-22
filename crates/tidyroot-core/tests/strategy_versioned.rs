@@ -4,7 +4,9 @@ use tidyroot_core::i18n::Lang;
 use tidyroot_core::rules::{Rule, parse_rules};
 use tidyroot_core::strategies::versioned::{self, compare_versions};
 use tidyroot_core::testenv::FakeEnv;
-use tidyroot_core::{Config, Finding, ScanCtx, ScanEvent};
+use tidyroot_core::{
+    BlockReason, CmdOutput, Config, Finding, ScanCtx, ScanEvent, SkipReason, revalidate,
+};
 
 /// The detail lines of `f` in `lang`.
 fn lines(f: &Finding, lang: Lang) -> Vec<String> {
@@ -297,4 +299,73 @@ fn equal_versions_newest_mtime_wins_then_name() {
     assert_eq!(ids(&scan(&r, &env)), vec!["v:v/b-1.0".to_string()]);
     set_mtime(&d.join("b-1.0"), 2000);
     assert_eq!(ids(&scan(&r, &env)), vec!["v:v/a-1.0".to_string()]);
+}
+
+/// A FakeEnv whose `lsof` reports no files under the test paths.
+fn quiet_env(home: &Path) -> FakeEnv {
+    FakeEnv::new(home).with_command(
+        "/usr/sbin/lsof",
+        &[],
+        CmdOutput {
+            success: true,
+            stdout: "p1\nf3\nn/dev/null\n".into(),
+            stderr: String::new(),
+        },
+    )
+}
+
+fn revalidate_with(f: &Finding, r: &Rule, env: &FakeEnv) -> Result<(), SkipReason> {
+    let config = Config::default_for(tidyroot_core::Env::home(env));
+    let ctx = ScanCtx {
+        env,
+        config: &config,
+    };
+    revalidate(f, r, &ctx)
+}
+
+const CHANGED: Result<(), SkipReason> = Err(SkipReason::Blocked(BlockReason::ChangedSinceScan));
+
+fn jetbrains_like(home: &Path) -> (std::path::PathBuf, Rule) {
+    let d = home.join("Library/JetBrains");
+    for n in ["RustRover2026.2", "RustRover2026.3"] {
+        mkver(&d, n);
+    }
+    let r = rule(
+        "~/Library/JetBrains",
+        "newest",
+        Some(r"^(?P<name>[A-Za-z]+)(?P<version>\d{4}\.\d+)$"),
+    );
+    (d, r)
+}
+
+#[test]
+fn revalidate_accepts_offered_old_version() {
+    let home = tempfile::tempdir().unwrap();
+    let (_d, r) = jetbrains_like(home.path());
+    let env = quiet_env(home.path());
+    let f = scan(&r, &env).remove(0);
+    assert_eq!(revalidate_with(&f, &r, &env), Ok(()));
+}
+
+#[test]
+fn revalidate_skips_when_kept_newer_version_is_gone() {
+    let home = tempfile::tempdir().unwrap();
+    let (d, r) = jetbrains_like(home.path());
+    let env = quiet_env(home.path());
+    let f = scan(&r, &env).remove(0);
+    fs::remove_dir_all(d.join("RustRover2026.3")).unwrap();
+    assert_eq!(revalidate_with(&f, &r, &env), CHANGED);
+}
+
+#[test]
+fn revalidate_skips_when_item_became_newest() {
+    let home = tempfile::tempdir().unwrap();
+    let (d, r) = jetbrains_like(home.path());
+    let env = quiet_env(home.path());
+    let f = scan(&r, &env).remove(0);
+    assert!(f.id.ends_with("RustRover2026.2"));
+    // The newer version is replaced by an older one: the offered item is now the newest.
+    fs::remove_dir_all(d.join("RustRover2026.3")).unwrap();
+    mkver(&d, "RustRover2026.1");
+    assert_eq!(revalidate_with(&f, &r, &env), CHANGED);
 }

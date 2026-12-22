@@ -97,6 +97,91 @@ pub fn owns_path(rule: &Rule, path: &Path, home: &Path) -> bool {
     grouped && !is_current
 }
 
+/// The directories directly in `parent`, grouped by the rule's `group_by`.
+fn group_children(parent: &Path, regex: Option<&Regex>) -> BTreeMap<String, Vec<Child>> {
+    let mut groups: BTreeMap<String, Vec<Child>> = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return groups;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let (group, version) = match regex {
+            Some(re) => {
+                let Some(caps) = re.captures(&name) else {
+                    continue;
+                };
+                let group = caps.name("name").map_or("", |m| m.as_str()).to_string();
+                let version = caps
+                    .name("version")
+                    .map_or(name.as_str(), |m| m.as_str())
+                    .to_string();
+                (group, version)
+            }
+            None => (String::new(), name.clone()),
+        };
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        groups.entry(group).or_default().push(Child {
+            path,
+            canonical,
+            name,
+            version,
+            mtime: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        });
+    }
+    groups
+}
+
+/// Index of the version to keep in one group of `parent`.
+fn kept_index(children: &[Child], keep: Keep, parent: &Path) -> usize {
+    let current = match keep {
+        Keep::CurrentSymlink => parent
+            .parent()
+            .map(|p| p.join("current"))
+            .and_then(|link| std::fs::canonicalize(link).ok()),
+        Keep::Newest => None,
+    };
+    current
+        .and_then(|cur| children.iter().position(|c| cur.starts_with(&c.canonical)))
+        .unwrap_or_else(|| newest(children))
+}
+
+/// Live re-check of what `scan` required: each path's group still has another
+/// version to keep, and the path is not that kept one. `ChangedSinceScan` otherwise.
+pub fn revalidate(rule: &Rule, existing: &[PathBuf]) -> Option<BlockReason> {
+    let Kind::Versioned { keep, group_by, .. } = &rule.kind else {
+        return None;
+    };
+    let regex = match group_by.as_deref().map(Regex::new) {
+        Some(Ok(r)) => Some(r),
+        Some(Err(_)) => return Some(BlockReason::ChangedSinceScan),
+        None => None,
+    };
+    for path in existing {
+        let Some(parent) = path.parent() else {
+            return Some(BlockReason::ChangedSinceScan);
+        };
+        let groups = group_children(parent, regex.as_ref());
+        let offered = groups.values().any(|children| {
+            children.len() >= 2
+                && children
+                    .iter()
+                    .position(|c| c.path == *path)
+                    .is_some_and(|i| i != kept_index(children, *keep, parent))
+        });
+        if !offered {
+            return Some(BlockReason::ChangedSinceScan);
+        }
+    }
+    None
+}
+
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
     let Kind::Versioned {
         parents,
@@ -146,59 +231,13 @@ fn scan_parent(
     out: &mut dyn FnMut(ScanEvent),
 ) {
     let home = ctx.env.home();
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
-    };
-    let mut groups: BTreeMap<String, Vec<Child>> = BTreeMap::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let (group, version) = match regex {
-            Some(re) => {
-                let Some(caps) = re.captures(&name) else {
-                    continue;
-                };
-                let group = caps.name("name").map_or("", |m| m.as_str()).to_string();
-                let version = caps
-                    .name("version")
-                    .map_or(name.as_str(), |m| m.as_str())
-                    .to_string();
-                (group, version)
-            }
-            None => (String::new(), name.clone()),
-        };
-        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        groups.entry(group).or_default().push(Child {
-            path,
-            canonical,
-            name,
-            version,
-            mtime: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-        });
-    }
-
-    let current = match keep {
-        Keep::CurrentSymlink => parent
-            .parent()
-            .map(|p| p.join("current"))
-            .and_then(|link| std::fs::canonicalize(link).ok()),
-        Keep::Newest => None,
-    };
+    let groups = group_children(parent, regex);
 
     for children in groups.values() {
         if children.len() < 2 {
             continue;
         }
-        let kept = current
-            .as_ref()
-            .and_then(|cur| children.iter().position(|c| cur.starts_with(&c.canonical)))
-            .unwrap_or_else(|| newest(children));
+        let kept = kept_index(children, keep, parent);
         let kept_name = &children[kept].name;
         for (i, child) in children.iter().enumerate() {
             if i == kept

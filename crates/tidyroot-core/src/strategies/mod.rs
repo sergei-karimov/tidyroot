@@ -50,6 +50,7 @@ pub fn revalidate_paths(
 ) -> Option<BlockReason> {
     match rule.kind {
         Kind::UnusedApps { .. } => unused_apps::revalidate(rule, ctx, paths, existing),
+        Kind::Versioned { .. } => versioned::revalidate(rule, existing),
         _ => None,
     }
 }
