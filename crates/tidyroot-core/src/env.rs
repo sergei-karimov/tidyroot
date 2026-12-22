@@ -1,5 +1,6 @@
 //! The only gateway to the OS: commands, processes, Spotlight, clock, home dir.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,16 @@ pub struct ProcessInfo {
     pub exe: PathBuf,
 }
 
+/// When an app was last used, as far as Spotlight can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastUsed {
+    At(SystemTime),
+    /// Spotlight indexes the app's volume and has no use recorded.
+    Never,
+    /// Spotlight could not answer: a failed call, unparsable output, or no indexing.
+    Unknown,
+}
+
 pub trait Env: Send + Sync {
     fn home(&self) -> &Path;
     fn which(&self, cmd: &str) -> Option<PathBuf>;
@@ -33,7 +44,10 @@ pub trait Env: Send + Sync {
     ) -> io::Result<CmdOutput>;
     /// Errors when the process list cannot be enumerated; callers must fail closed.
     fn processes(&self) -> io::Result<Vec<ProcessInfo>>;
-    fn app_last_used(&self, app: &Path) -> Option<SystemTime>;
+    /// Spotlight's `kMDItemLastUsedDate` for `app`. `Never` means Spotlight returned
+    /// `(null)`; that only means "never used" when the app's volume is indexed,
+    /// which [`Spotlight::last_used`] checks. Callers use that, not this.
+    fn app_last_used(&self, app: &Path) -> LastUsed;
     fn now(&self) -> SystemTime;
     fn applications_dirs(&self) -> Vec<PathBuf>;
 }
@@ -161,16 +175,13 @@ impl Env for SystemEnv {
         Ok(procs)
     }
 
-    fn app_last_used(&self, app: &Path) -> Option<SystemTime> {
-        let out = Command::new("mdls")
-            .args(["-raw", "-name", "kMDItemLastUsedDate"])
-            .arg(app)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+    fn app_last_used(&self, app: &Path) -> LastUsed {
+        let mut cmd = Command::new(MDLS);
+        cmd.args(["-raw", "-name", "kMDItemLastUsedDate"]).arg(app);
+        match run_command(cmd) {
+            Ok(out) if out.success => parse_mdls_last_used(&out.stdout),
+            _ => LastUsed::Unknown,
         }
-        parse_mdls_date(&String::from_utf8_lossy(&out.stdout))
     }
 
     fn now(&self) -> SystemTime {
@@ -193,6 +204,70 @@ pub(crate) fn run_command(mut cmd: Command) -> io::Result<CmdOutput> {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
+}
+
+/// Absolute, so a PATH without `/usr/bin` (GUI launches) cannot hide them.
+const MDLS: &str = "/usr/bin/mdls";
+const MDUTIL: &str = "/usr/bin/mdutil";
+
+/// Last-use lookups for one scan (or one revalidation). Spotlight's indexing
+/// state is read with `mdutil -s <volume>` through [`Env::run`], once per volume,
+/// the first time an app on that volume reports `(null)`.
+pub struct Spotlight<'a> {
+    env: &'a dyn Env,
+    indexed: HashMap<PathBuf, bool>,
+}
+
+impl<'a> Spotlight<'a> {
+    pub fn new(env: &'a dyn Env) -> Self {
+        Spotlight {
+            env,
+            indexed: HashMap::new(),
+        }
+    }
+
+    /// `Never` only if Spotlight indexes the app's volume; otherwise `Unknown`.
+    pub fn last_used(&mut self, app: &Path) -> LastUsed {
+        match self.env.app_last_used(app) {
+            LastUsed::Never if volume_of(app).is_some_and(|v| self.indexed(v)) => LastUsed::Never,
+            LastUsed::Never => LastUsed::Unknown,
+            other => other,
+        }
+    }
+
+    fn indexed(&mut self, volume: PathBuf) -> bool {
+        let env = self.env;
+        *self.indexed.entry(volume).or_insert_with_key(|vol| {
+            vol.to_str().is_some_and(|v| {
+                env.run(MDUTIL, &["-s", v], None)
+                    .is_ok_and(|o| o.success && o.stdout.contains("Indexing enabled"))
+            })
+        })
+    }
+}
+
+/// Mount point of the volume holding `path`.
+fn volume_of(path: &Path) -> Option<PathBuf> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `statfs` is plain old data; all-zero is a valid value.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is NUL-terminated and `st` is a valid out-pointer for the call.
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    // SAFETY: the kernel fills `f_mntonname` with a NUL-terminated string.
+    let name = unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
+}
+
+/// Maps `mdls -raw` output: `(null)` is `Never`, a date is `At`, anything else `Unknown`.
+pub(crate) fn parse_mdls_last_used(s: &str) -> LastUsed {
+    if s.trim() == "(null)" {
+        return LastUsed::Never;
+    }
+    parse_mdls_date(s).map_or(LastUsed::Unknown, LastUsed::At)
 }
 
 /// Parses `YYYY-MM-DD HH:MM:SS +0000`; `(null)` and malformed input give `None`.
@@ -263,6 +338,17 @@ mod tests {
             secs(parse_mdls_date("1970-01-01 02:00:00 +0200").unwrap()),
             0
         );
+    }
+
+    #[test]
+    fn maps_mdls_output_to_last_used() {
+        assert_eq!(parse_mdls_last_used("(null)\n"), LastUsed::Never);
+        assert_eq!(
+            parse_mdls_last_used("1970-01-02 00:00:00 +0000"),
+            LastUsed::At(SystemTime::UNIX_EPOCH + Duration::from_secs(86400))
+        );
+        assert_eq!(parse_mdls_last_used(""), LastUsed::Unknown);
+        assert_eq!(parse_mdls_last_used("garbage"), LastUsed::Unknown);
     }
 
     #[test]

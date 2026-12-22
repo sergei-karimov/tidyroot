@@ -12,7 +12,7 @@ use crate::env::Env;
 use crate::finding::{BlockReason, ScanCtx, ScanEvent};
 use crate::i18n::Localized;
 use crate::rules::{Kind, Rule};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// True iff the strategy of `rule.kind` could have emitted `program args` with
 /// exactly the environment `env`.
@@ -36,6 +36,20 @@ pub fn revalidate_command(
 ) -> Option<BlockReason> {
     match rule.kind {
         Kind::Docker if program == "docker" => docker::revalidate_command(env, args, detail),
+        _ => None,
+    }
+}
+
+/// Live re-check of a Trash finding beyond path ownership: `paths` as the scan
+/// listed them, `existing` those still present. `Some` refuses the finding.
+pub fn revalidate_paths(
+    rule: &Rule,
+    ctx: &ScanCtx,
+    paths: &[PathBuf],
+    existing: &[PathBuf],
+) -> Option<BlockReason> {
+    match rule.kind {
+        Kind::UnusedApps { .. } => unused_apps::revalidate(rule, ctx, paths, existing),
         _ => None,
     }
 }

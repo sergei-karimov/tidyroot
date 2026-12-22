@@ -1,11 +1,14 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tidyroot_core::i18n::Lang;
 use tidyroot_core::rules::{Risk, Rule, parse_rules};
 use tidyroot_core::strategies::{unused_apps, vscode};
 use tidyroot_core::testenv::FakeEnv;
-use tidyroot_core::{Action, BlockReason, Config, Finding, ScanCtx, ScanEvent};
+use tidyroot_core::{
+    Action, BlockReason, CmdOutput, Config, Finding, LastUsed, ScanCtx, ScanEvent, SkipReason,
+    revalidate,
+};
 
 /// The detail lines of `f` in `lang`.
 fn lines(f: &Finding, lang: Lang) -> Vec<String> {
@@ -125,24 +128,339 @@ fn vscode_ignores_symlinks_and_dot_entries() {
 
 const APP_RULE: &str = r#"type = "unused_apps", apps = [{ name = "GoLand", bundle = "GoLand.app", leftovers = ["~/Library/Logs/JetBrains/GoLand*"] }]"#;
 
-fn app_setup(last_used_days: Option<u64>) -> (tempfile::TempDir, tempfile::TempDir, FakeEnv) {
-    let home = tempfile::tempdir().unwrap();
-    let apps = tempfile::tempdir().unwrap();
-    let app = apps.path().join("GoLand.app");
-    mkext(apps.path(), "GoLand.app");
+const NOW_DAYS: u32 = 20_000;
+const MDUTIL: &str = "/usr/bin/mdutil";
+const PLUTIL: &str = "/usr/bin/plutil";
+const LSOF: &str = "/usr/sbin/lsof";
+const INDEXING_ON: &str = "/System/Volumes/Data:\n\tIndexing enabled. \n";
+const INDEXING_OFF: &str = "/System/Volumes/Data:\n\tIndexing disabled.\n";
+
+fn now() -> SystemTime {
+    SystemTime::UNIX_EPOCH + DAY * NOW_DAYS
+}
+
+fn ok(stdout: &str) -> CmdOutput {
+    CmdOutput {
+        success: true,
+        stdout: stdout.into(),
+        stderr: String::new(),
+    }
+}
+
+/// Creates a deletable `GoLand.app` in `dir`.
+fn mkapp(dir: &Path) -> PathBuf {
+    let app = dir.join("GoLand.app");
+    mkext(dir, "GoLand.app");
     fs::create_dir_all(app.join("Contents")).unwrap();
     fs::write(app.join("Contents/Info.plist"), "x").unwrap();
+    app
+}
+
+/// A FakeEnv over `home` with Spotlight answering `mdutil -s` with `indexing`
+/// and lsof reporting no open files under the test paths.
+fn app_env(home: &Path, indexing: &str) -> FakeEnv {
+    FakeEnv::new(home)
+        .with_now(now())
+        .with_command(MDUTIL, &["-s"], ok(indexing))
+        .with_command(LSOF, &[], ok("p1\nf3\nn/dev/null\n"))
+}
+
+/// Registers `id` as the `CFBundleIdentifier` of `app`.
+fn with_bundle_id(env: FakeEnv, app: &Path, id: &str) -> FakeEnv {
+    let plist = app.join("Contents/Info.plist");
+    env.with_command(
+        PLUTIL,
+        &[
+            "-extract",
+            "CFBundleIdentifier",
+            "raw",
+            "-o",
+            "-",
+            plist.to_str().unwrap(),
+        ],
+        ok(&format!("{id}\n")),
+    )
+}
+
+fn app_setup(last_used_days: Option<u64>) -> (tempfile::TempDir, tempfile::TempDir, FakeEnv) {
+    app_setup_with(
+        last_used_days.map_or(LastUsed::Never, |d| LastUsed::At(now() - DAY * d as u32)),
+        INDEXING_ON,
+    )
+}
+
+fn app_setup_with(
+    last: LastUsed,
+    indexing: &str,
+) -> (tempfile::TempDir, tempfile::TempDir, FakeEnv) {
+    let home = tempfile::tempdir().unwrap();
+    let apps = tempfile::tempdir().unwrap();
+    let app = mkapp(apps.path());
     let log = home.path().join("Library/Logs/JetBrains/GoLand2024");
     fs::create_dir_all(&log).unwrap();
     fs::write(log.join("idea.log"), vec![1u8; 64 * 1024]).unwrap();
-    let now = SystemTime::UNIX_EPOCH + DAY * 20_000;
-    let mut env = FakeEnv::new(home.path())
-        .with_now(now)
-        .with_applications_dir(apps.path());
-    if let Some(d) = last_used_days {
-        env = env.with_last_used(&app, now - DAY * d as u32);
-    }
+    let env = app_env(home.path(), indexing)
+        .with_applications_dir(apps.path())
+        .with_last_use(&app, last);
     (home, apps, env)
+}
+
+/// Findings and notice texts (en) of one scan.
+fn run_events(r: &Rule, env: &FakeEnv) -> (Vec<Finding>, Vec<tidyroot_core::i18n::Localized>) {
+    let config = Config::default_for(tidyroot_core::Env::home(env));
+    let ctx = ScanCtx {
+        env,
+        config: &config,
+    };
+    let (mut found, mut notices) = (Vec::new(), Vec::new());
+    unused_apps::scan(r, &ctx, &mut |e| match e {
+        ScanEvent::Finding(f) => found.push(f),
+        ScanEvent::Notice { message, .. } => notices.push(message),
+    });
+    (found, notices)
+}
+
+fn revalidate_with(f: &Finding, r: &Rule, env: &FakeEnv) -> Result<(), SkipReason> {
+    let config = Config::default_for(tidyroot_core::Env::home(env));
+    let ctx = ScanCtx {
+        env,
+        config: &config,
+    };
+    revalidate(f, r, &ctx)
+}
+
+#[test]
+fn unknown_last_use_is_not_unused() {
+    let (_h, _a, env) = app_setup_with(LastUsed::Unknown, INDEXING_ON);
+    let (found, notices) = run_events(&rule(APP_RULE), &env);
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+}
+
+#[test]
+fn spotlight_off_emits_notice_and_no_findings() {
+    // mdls says `(null)`, but the volume is not indexed: unknown, not "never".
+    let (_h, _a, env) = app_setup_with(LastUsed::Never, INDEXING_OFF);
+    let (found, notices) = run_events(&rule(APP_RULE), &env);
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let n = &notices[0];
+    assert_eq!(
+        n.get(Lang::En),
+        "Spotlight could not say when apps were last used, so no app is offered"
+    );
+    assert_ne!(n.get(Lang::Ru), n.get(Lang::En));
+    assert_ne!(n.get(Lang::Et), n.get(Lang::En));
+}
+
+#[test]
+fn spotlight_state_unreadable_is_unknown() {
+    let home = tempfile::tempdir().unwrap();
+    let apps = tempfile::tempdir().unwrap();
+    mkapp(apps.path());
+    // No mdutil registered: the call fails.
+    let env = FakeEnv::new(home.path())
+        .with_now(now())
+        .with_applications_dir(apps.path());
+    let (found, notices) = run_events(&rule(APP_RULE), &env);
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(notices.len(), 1);
+}
+
+#[test]
+fn indexing_is_read_once_per_scan() {
+    let home = tempfile::tempdir().unwrap();
+    let (a1, a2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    mkapp(a1.path());
+    mkapp(a2.path());
+    let env = app_env(home.path(), INDEXING_ON)
+        .with_applications_dir(a1.path())
+        .with_applications_dir(a2.path());
+    run_events(&rule(APP_RULE), &env);
+    let mdutil = env.runs().iter().filter(|r| r.program == MDUTIL).count();
+    assert_eq!(mdutil, 1);
+}
+
+#[test]
+fn revalidate_skips_app_used_since_scan() {
+    let (home, apps, env) = app_setup(Some(90));
+    let r = rule(APP_RULE);
+    let (found, _) = run_events(&r, &env);
+    assert_eq!(found.len(), 1);
+    assert_eq!(revalidate_with(&found[0], &r, &env), Ok(()));
+    let app = apps.path().join("GoLand.app");
+    let live = app_env(home.path(), INDEXING_ON)
+        .with_applications_dir(apps.path())
+        .with_last_used(&app, now() - DAY);
+    assert_eq!(
+        revalidate_with(&found[0], &r, &live),
+        Err(SkipReason::Blocked(BlockReason::ChangedSinceScan))
+    );
+}
+
+#[test]
+fn revalidate_skips_app_whose_last_use_became_unknown() {
+    let (home, apps, env) = app_setup(None);
+    let r = rule(APP_RULE);
+    let (found, _) = run_events(&r, &env);
+    assert_eq!(found.len(), 1);
+    let app = apps.path().join("GoLand.app");
+    let unknown = app_env(home.path(), INDEXING_ON)
+        .with_applications_dir(apps.path())
+        .with_last_use(&app, LastUsed::Unknown);
+    assert_eq!(
+        revalidate_with(&found[0], &r, &unknown),
+        Err(SkipReason::Blocked(BlockReason::NoAccess))
+    );
+    // Spotlight switched off: `(null)` no longer means "never".
+    let off = app_env(home.path(), INDEXING_OFF).with_applications_dir(apps.path());
+    assert_eq!(
+        revalidate_with(&found[0], &r, &off),
+        Err(SkipReason::Blocked(BlockReason::NoAccess))
+    );
+}
+
+/// Two copies of GoLand (`old` first in the search order), the shared log folder.
+fn two_copies(
+    old_last: LastUsed,
+    other_last: LastUsed,
+    ids: [Option<&str>; 2],
+) -> (tempfile::TempDir, [tempfile::TempDir; 2], FakeEnv) {
+    let home = tempfile::tempdir().unwrap();
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let log = home.path().join("Library/Logs/JetBrains/GoLand2024");
+    fs::create_dir_all(&log).unwrap();
+    fs::write(log.join("idea.log"), vec![1u8; 64 * 1024]).unwrap();
+    let mut env = app_env(home.path(), INDEXING_ON);
+    for (i, last) in [old_last, other_last].into_iter().enumerate() {
+        let app = mkapp(dirs[i].path());
+        env = env
+            .with_applications_dir(dirs[i].path())
+            .with_last_use(&app, last);
+        if let Some(id) = ids[i] {
+            env = with_bundle_id(env, &app, id);
+        }
+    }
+    (home, dirs, env)
+}
+
+const GOLAND_ID: &str = "com.jetbrains.goland";
+
+fn left_out_note(f: &Finding) -> bool {
+    f.detail.iter().any(|d| {
+        d.get(Lang::En).contains("Shared settings")
+            && d.get(Lang::Ru) != d.get(Lang::En)
+            && d.get(Lang::Et) != d.get(Lang::En)
+    })
+}
+
+#[test]
+fn old_copy_does_not_take_live_copys_data() {
+    let old = LastUsed::At(now() - DAY * 400);
+    for live in [LastUsed::At(now() - DAY), LastUsed::Unknown] {
+        let (_h, dirs, env) = two_copies(old, live, [Some(GOLAND_ID), Some(GOLAND_ID)]);
+        let (found, _) = run_events(&rule(APP_RULE), &env);
+        assert_eq!(found.len(), 1, "{live:?}: {found:?}");
+        assert_eq!(
+            found[0].action,
+            Action::Trash {
+                paths: vec![dirs[0].path().join("GoLand.app")]
+            },
+            "{live:?}"
+        );
+        assert!(left_out_note(&found[0]), "{:?}", found[0].detail);
+    }
+}
+
+#[test]
+fn copy_with_unreadable_bundle_id_does_not_take_siblings_data() {
+    let old = LastUsed::At(now() - DAY * 400);
+    let live = LastUsed::At(now() - DAY);
+    // Either side's id unreadable: the copies cannot be told apart, so the old one
+    // must not take the shared data.
+    for ids in [
+        [None, Some(GOLAND_ID)],
+        [Some(GOLAND_ID), None],
+        [None, None],
+    ] {
+        let (_h, dirs, env) = two_copies(old, live, ids);
+        let (found, _) = run_events(&rule(APP_RULE), &env);
+        assert_eq!(found.len(), 1, "{ids:?}: {found:?}");
+        assert_eq!(
+            found[0].action,
+            Action::Trash {
+                paths: vec![dirs[0].path().join("GoLand.app")]
+            },
+            "{ids:?}"
+        );
+        assert!(left_out_note(&found[0]), "{ids:?}");
+    }
+}
+
+#[test]
+fn single_copy_with_unreadable_bundle_id_keeps_shared_data() {
+    let (home, apps, env) = app_setup(Some(90));
+    let (found, _) = run_events(&rule(APP_RULE), &env);
+    assert_eq!(
+        found[0].action,
+        Action::Trash {
+            paths: vec![
+                apps.path().join("GoLand.app"),
+                home.path().join("Library/Logs/JetBrains/GoLand2024")
+            ]
+        }
+    );
+}
+
+#[test]
+fn all_copies_unused_keep_shared_data() {
+    let old = LastUsed::At(now() - DAY * 400);
+    let (home, dirs, env) = two_copies(old, LastUsed::Never, [Some(GOLAND_ID), Some(GOLAND_ID)]);
+    let r = rule(APP_RULE);
+    let (found, _) = run_events(&r, &env);
+    assert_eq!(found.len(), 2, "{found:?}");
+    // The shared data goes with one copy only, so it is sized and trashed once.
+    assert_eq!(
+        found[0].action,
+        Action::Trash {
+            paths: vec![
+                dirs[0].path().join("GoLand.app"),
+                home.path().join("Library/Logs/JetBrains/GoLand2024")
+            ]
+        }
+    );
+    assert_eq!(
+        found[1].action,
+        Action::Trash {
+            paths: vec![dirs[1].path().join("GoLand.app")]
+        }
+    );
+    assert_ne!(found[0].id, found[1].id);
+    assert!(!left_out_note(&found[0]));
+    assert_eq!(revalidate_with(&found[0], &r, &env), Ok(()));
+}
+
+#[test]
+fn revalidate_drops_shared_data_when_sibling_became_live() {
+    let old = LastUsed::At(now() - DAY * 400);
+    let (home, dirs, env) = two_copies(old, old, [Some(GOLAND_ID), Some(GOLAND_ID)]);
+    let r = rule(APP_RULE);
+    let (found, _) = run_events(&r, &env);
+    assert_eq!(found.len(), 2);
+    let mut live = app_env(home.path(), INDEXING_ON);
+    for (i, last) in [old, LastUsed::At(now() - DAY)].into_iter().enumerate() {
+        let app = dirs[i].path().join("GoLand.app");
+        live = with_bundle_id(
+            live.with_applications_dir(dirs[i].path())
+                .with_last_use(&app, last),
+            &app,
+            GOLAND_ID,
+        );
+    }
+    assert_eq!(
+        revalidate_with(&found[0], &r, &live),
+        Err(SkipReason::Blocked(BlockReason::ChangedSinceScan))
+    );
 }
 
 #[test]
@@ -209,7 +527,7 @@ fn never_used_app_is_unused() {
 fn missing_app_no_finding() {
     let home = tempfile::tempdir().unwrap();
     let apps = tempfile::tempdir().unwrap();
-    let env = FakeEnv::new(home.path()).with_applications_dir(apps.path());
+    let env = app_env(home.path(), INDEXING_ON).with_applications_dir(apps.path());
     assert!(run(unused_apps::scan, &rule(APP_RULE), &env).is_empty());
 }
 
@@ -293,7 +611,7 @@ fn symlinked_bundle_no_finding() {
     fs::create_dir_all(real.path().join("X.app/Contents")).unwrap();
     fs::write(real.path().join("X.app/Contents/Info.plist"), "x").unwrap();
     std::os::unix::fs::symlink(real.path().join("X.app"), apps.path().join("GoLand.app")).unwrap();
-    let env = FakeEnv::new(home.path()).with_applications_dir(apps.path());
+    let env = app_env(home.path(), INDEXING_ON).with_applications_dir(apps.path());
     assert!(run(unused_apps::scan, &rule(APP_RULE), &env).is_empty());
 }
 

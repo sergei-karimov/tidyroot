@@ -18,7 +18,7 @@ pub mod trash;
 
 pub use clean::{CleanOptions, CleanReport, PurgeReport, clean, purge_trashed, purgeable};
 pub use config::Config;
-pub use env::{CmdOutput, Env, ProcessInfo, SystemEnv, is_app_running};
+pub use env::{CmdOutput, Env, LastUsed, ProcessInfo, SystemEnv, is_app_running};
 pub use finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent, rule_detected};
 pub use journal::{
     Journal, JournalEvent, TrashedItem, latest_session, latest_trash_session, trashed_in_session,

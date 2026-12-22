@@ -107,10 +107,7 @@ fn finds_inside_hidden_claude_worktrees() {
         home.path(),
         "source/demo/.claude/worktrees/lexer/Cargo.toml",
     );
-    touch(
-        home.path(),
-        "source/demo/.claude/worktrees/lexer/target/x",
-    );
+    touch(home.path(), "source/demo/.claude/worktrees/lexer/target/x");
     let found = scan(&rule(RUST), home.path());
     assert_eq!(found.len(), 1);
 }

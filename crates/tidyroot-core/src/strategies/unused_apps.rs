@@ -1,16 +1,17 @@
 //! Applications not opened for a long time, plus their leftovers.
 
+use crate::env::{Env, LastUsed, Spotlight};
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
 use crate::i18n::{Localized, never};
 use crate::paths::{expand, inside_without_symlinks};
 use crate::protected::{is_deletable_app_bundle, is_protected};
-use crate::rules::{Kind, Risk, Rule};
+use crate::rules::{AppSpec, Kind, Risk, Rule};
 use crate::size::allocated_size;
 use crate::strategies::worktrees::format_date;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 fn writable(dir: &Path) -> bool {
     CString::new(dir.as_os_str().as_bytes())
@@ -49,65 +50,282 @@ pub fn owns_path(rule: &Rule, path: &Path, home: &Path, app_dirs: &[PathBuf]) ->
     })
 }
 
+/// Absolute, so a PATH without `/usr/bin` (GUI launches) cannot hide it.
+const PLUTIL: &str = "/usr/bin/plutil";
+
+/// `CFBundleIdentifier` from the bundle's `Contents/Info.plist`; `None` if it cannot be read.
+fn bundle_id(env: &dyn Env, bundle: &Path) -> Option<String> {
+    let plist = bundle.join("Contents/Info.plist");
+    let args = [
+        "-extract",
+        "CFBundleIdentifier",
+        "raw",
+        "-o",
+        "-",
+        plist.to_str()?,
+    ];
+    let out = env.run(PLUTIL, &args, None).ok()?;
+    let id = out.stdout.trim();
+    (out.success && !id.is_empty() && !id.contains('\n')).then(|| id.to_string())
+}
+
+/// One copy of a rule app found in an applications dir.
+struct AppCopy<'a> {
+    app: &'a AppSpec,
+    bundle: PathBuf,
+    last_used: LastUsed,
+    id: Option<String>,
+    /// First copy of this bundle name in the applications-dir order.
+    first_of_name: bool,
+}
+
+/// Where the app's shared support, cache and preference paths go.
+#[derive(Clone, Copy, PartialEq)]
+enum Shared {
+    /// With this copy's finding.
+    Own,
+    /// Nowhere: another copy is used recently, has an unknown last use, or
+    /// cannot be told apart from this one.
+    LeftOut,
+    /// With the finding of an earlier unused copy of the same app.
+    WithOther,
+}
+
+/// What the rule offers for one copy.
+struct Offer {
+    paths: Vec<PathBuf>,
+    shared: Shared,
+}
+
+/// Every copy of every rule app, symlinked or not, in rule and dir order.
+fn find_copies<'a>(
+    apps: &'a [AppSpec],
+    env: &dyn Env,
+    dirs: &[PathBuf],
+    spotlight: &mut Spotlight,
+) -> Vec<AppCopy<'a>> {
+    let mut copies = Vec::new();
+    for app in apps {
+        let mut first_of_name = true;
+        for dir in dirs {
+            let bundle = dir.join(&app.bundle);
+            if std::fs::symlink_metadata(&bundle).is_err() {
+                continue;
+            }
+            copies.push(AppCopy {
+                app,
+                last_used: spotlight.last_used(&bundle),
+                id: bundle_id(env, &bundle),
+                bundle,
+                first_of_name,
+            });
+            first_of_name = false;
+        }
+    }
+    copies
+}
+
+/// The offer for each copy (`None`: not offered). Copies sharing a bundle id
+/// are one group; a copy whose id cannot be read is its own group, and keeps
+/// the shared data only if no other copy has the same bundle name.
+fn offers(
+    copies: &[AppCopy],
+    home: &Path,
+    dirs: &[PathBuf],
+    is_unused: impl Fn(LastUsed) -> bool,
+) -> Vec<Option<Offer>> {
+    let offered: Vec<bool> = copies
+        .iter()
+        .map(|c| is_unused(c.last_used) && is_deletable_app_bundle(&c.bundle, dirs))
+        .collect();
+    copies
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if !offered[i] {
+                return None;
+            }
+            let others = || copies.iter().enumerate().filter(move |(j, _)| *j != i);
+            let same_name = |o: &AppCopy| o.app.bundle == c.app.bundle;
+            let same_group = |o: &AppCopy| c.id.is_some() && o.id == c.id;
+            let safe = match c.id {
+                Some(_) => others().all(|(_, o)| {
+                    (!same_group(o) || is_unused(o.last_used)) && !(same_name(o) && o.id.is_none())
+                }),
+                None => others().all(|(_, o)| !same_name(o)),
+            };
+            let shared = if !safe {
+                Shared::LeftOut
+            } else if others().any(|(j, o)| j < i && offered[j] && same_group(o) && same_name(o)) {
+                Shared::WithOther
+            } else {
+                Shared::Own
+            };
+            let mut paths = vec![c.bundle.clone()];
+            if shared == Shared::Own {
+                for pattern in &c.app.leftovers {
+                    for p in expand(pattern, home) {
+                        if !paths.contains(&p) && !is_protected(&p, home) {
+                            paths.push(p);
+                        }
+                    }
+                }
+            }
+            // Drop paths lying inside another selected path: sized and trashed once.
+            let all = paths.clone();
+            paths.retain(|p| !all.iter().any(|q| q != p && p.starts_with(q)));
+            Some(Offer { paths, shared })
+        })
+        .collect()
+}
+
+/// Unused: last used longer than `limit` before `now`, or never. Unknown is not unused.
+fn unused_since(now: SystemTime, limit: Duration) -> impl Fn(LastUsed) -> bool {
+    move |last| match last {
+        LastUsed::At(t) => now.duration_since(t).is_ok_and(|age| age > limit),
+        LastUsed::Never => true,
+        LastUsed::Unknown => false,
+    }
+}
+
+fn limit(ctx: &ScanCtx) -> Duration {
+    Duration::from_secs(u64::from(ctx.config.unused_app_days) * 86400)
+}
+
+fn shared_note(shared: Shared) -> Option<Localized> {
+    match shared {
+        Shared::Own => None,
+        Shared::LeftOut => Some(Localized::new(
+            "Shared settings and caches are left out: another copy of this app is in use, \
+             or Spotlight cannot say when it was last used",
+            "Общие настройки и кэши не включены: другая копия этого приложения используется \
+             или Spotlight не знает, когда её запускали",
+            "Jagatud seaded ja vahemälud on välja jäetud: rakenduse teine koopia on kasutusel \
+             või Spotlight ei tea, millal seda viimati kasutati",
+        )),
+        Shared::WithOther => Some(Localized::new(
+            "Shared settings and caches are offered with another copy of this app",
+            "Общие настройки и кэши предложены вместе с другой копией этого приложения",
+            "Jagatud seaded ja vahemälud on pakutud koos rakenduse teise koopiaga",
+        )),
+    }
+}
+
 pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
     let Kind::UnusedApps { apps } = &rule.kind else {
         return;
     };
     let home = ctx.env.home();
     let dirs = ctx.env.applications_dirs();
-    let now = ctx.env.now();
-    let limit = Duration::from_secs(u64::from(ctx.config.unused_app_days) * 86400);
-    for app in apps {
-        let Some(bundle) = dirs
-            .iter()
-            .map(|d| d.join(&app.bundle))
-            .find(|p| std::fs::symlink_metadata(p).is_ok())
-        else {
+    let mut spotlight = Spotlight::new(ctx.env);
+    let copies = find_copies(apps, ctx.env, &dirs, &mut spotlight);
+    let offers = offers(
+        &copies,
+        home,
+        &dirs,
+        unused_since(ctx.env.now(), limit(ctx)),
+    );
+    for (c, offer) in copies.iter().zip(offers) {
+        let Some(Offer { paths, shared }) = offer else {
             continue;
         };
-        let last_used = ctx.env.app_last_used(&bundle);
-        let unused = last_used.is_none_or(|t| now.duration_since(t).is_ok_and(|age| age > limit));
-        if !unused || !is_deletable_app_bundle(&bundle, &dirs) {
-            continue;
-        }
-        let mut paths = vec![bundle.clone()];
-        for pattern in &app.leftovers {
-            for p in expand(pattern, home) {
-                if !paths.contains(&p) && !is_protected(&p, home) {
-                    paths.push(p);
-                }
-            }
-        }
-        // Drop paths lying inside another selected path: sized and trashed once.
-        let all = paths.clone();
-        paths.retain(|p| !all.iter().any(|q| q != p && p.starts_with(q)));
         let (mut bytes, mut partial) = (0, false);
         for p in &paths {
             let s = allocated_size(p);
             bytes += s.bytes;
             partial |= s.partial;
         }
-        let blocked = bundle
+        let blocked = c
+            .bundle
             .parent()
-            .is_some_and(|d| !writable(d) || !writable(&bundle))
+            .is_some_and(|d| !writable(d) || !writable(&c.bundle))
             .then_some(BlockReason::NotWritable);
+        let last_used = match c.last_used {
+            LastUsed::At(t) => Some(t),
+            LastUsed::Never | LastUsed::Unknown => None,
+        };
+        let mut detail = vec![Localized::labeled(
+            &Localized::new("Last used", "Последний запуск", "Viimati kasutatud"),
+            &last_used.map_or_else(never, |t| Localized::plain(format_date(t))),
+        )];
+        detail.extend(shared_note(shared));
+        let id = if c.first_of_name {
+            format!("{}:{}", rule.id, c.app.bundle)
+        } else {
+            format!("{}:{}", rule.id, c.bundle.display())
+        };
         out(ScanEvent::Finding(Finding {
-            id: format!("{}:{}", rule.id, app.bundle),
+            id,
             rule_id: rule.id.clone(),
             category: rule.category,
             risk: Risk::Yellow,
             title: rule.title.clone(),
             description: rule.description.clone(),
             after_delete: rule.after_delete.clone(),
-            detail: vec![Localized::labeled(
-                &Localized::new("Last used", "Последний запуск", "Viimati kasutatud"),
-                &last_used.map_or_else(never, |t| Localized::plain(format_date(t))),
-            )],
+            detail,
             bytes,
             size_partial: partial,
             blocked,
             action: Action::Trash { paths },
             last_modified: last_used,
         }));
+    }
+    if copies.iter().any(|c| c.last_used == LastUsed::Unknown) {
+        out(ScanEvent::Notice {
+            rule_id: rule.id.clone(),
+            category: rule.category,
+            message: Localized::new(
+                "Spotlight could not say when apps were last used, so no app is offered",
+                "Spotlight не смог сказать, когда приложения запускались в последний раз, \
+                 поэтому ни одно приложение не предложено",
+                "Spotlight ei osanud öelda, millal rakendusi viimati kasutati, \
+                 seega ühtegi rakendust ei pakuta",
+            ),
+        });
+    }
+}
+
+/// Re-checks a Trash finding of this rule: its `.app` (exactly one among
+/// `paths`) must still be unused, and every `existing` path must still be part
+/// of what the scan would offer for it now. `NoAccess` if the app's last use is
+/// now unknown; `ChangedSinceScan` otherwise.
+pub fn revalidate(
+    rule: &Rule,
+    ctx: &ScanCtx,
+    paths: &[PathBuf],
+    existing: &[PathBuf],
+) -> Option<BlockReason> {
+    let Kind::UnusedApps { apps } = &rule.kind else {
+        return None;
+    };
+    let dirs = ctx.env.applications_dirs();
+    let bundles: Vec<&PathBuf> = paths
+        .iter()
+        .filter(|p| {
+            apps.iter()
+                .any(|a| dirs.iter().any(|d| d.join(&a.bundle) == **p))
+        })
+        .collect();
+    let [bundle] = bundles[..] else {
+        return Some(BlockReason::ChangedSinceScan);
+    };
+    let mut spotlight = Spotlight::new(ctx.env);
+    let copies = find_copies(apps, ctx.env, &dirs, &mut spotlight);
+    let offers = offers(
+        &copies,
+        ctx.env.home(),
+        &dirs,
+        unused_since(ctx.env.now(), limit(ctx)),
+    );
+    let Some(i) = copies.iter().position(|c| &c.bundle == bundle) else {
+        return Some(BlockReason::ChangedSinceScan);
+    };
+    match (&offers[i], copies[i].last_used) {
+        (_, LastUsed::Unknown) => Some(BlockReason::NoAccess),
+        (None, _) => Some(BlockReason::ChangedSinceScan),
+        (Some(offer), _) => (!existing
+            .iter()
+            .all(|p| offer.paths.iter().any(|q| p.starts_with(q))))
+        .then_some(BlockReason::ChangedSinceScan),
     }
 }

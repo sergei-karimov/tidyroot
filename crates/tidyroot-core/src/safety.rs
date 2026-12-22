@@ -168,8 +168,8 @@ pub fn revalidate(f: &Finding, rule: &Rule, ctx: &ScanCtx) -> Result<(), SkipRea
 }
 
 /// First failing check wins: process list, existence, binding of the action to
-/// its rule, protection, worktree state, running apps / in-use executables,
-/// open files. On success returns the vetted paths to act on (empty for a
+/// its rule, protection, the rule's own live conditions (unused apps), worktree
+/// state, running apps / in-use executables, open files. On success returns the vetted paths to act on (empty for a
 /// Command); the caller must act on exactly these and nothing else.
 pub(crate) fn revalidate_in(
     f: &Finding,
@@ -198,6 +198,9 @@ pub(crate) fn revalidate_in(
                 .any(|p| is_protected(p, home) && !is_deletable_app_bundle(p, &apps))
             {
                 return blocked(BlockReason::Protected);
+            }
+            if let Some(b) = strategies::revalidate_paths(rule, ctx, paths, &existing) {
+                return blocked(b);
             }
             existing
         }

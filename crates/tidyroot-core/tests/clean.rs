@@ -10,7 +10,7 @@ use tidyroot_core::rules::{Category, Risk, parse_rules};
 use tidyroot_core::testenv::FakeEnv;
 use tidyroot_core::{
     Action, BlockReason, CleanOptions, CleanReport, CmdOutput, Config, Env, Finding, Journal,
-    ProcessInfo, ScanCtx, SkipReason, TrashedItem, allocated_size, clean, open_files,
+    LastUsed, ProcessInfo, ScanCtx, SkipReason, TrashedItem, allocated_size, clean, open_files,
     purge_trashed, purgeable, revalidate, scan_collect, trash_dir, trashed_in_session,
 };
 
@@ -1425,7 +1425,7 @@ impl Env for AppearDuringCheck {
     fn processes(&self) -> io::Result<Vec<ProcessInfo>> {
         self.inner.processes()
     }
-    fn app_last_used(&self, app: &Path) -> Option<SystemTime> {
+    fn app_last_used(&self, app: &Path) -> LastUsed {
         self.inner.app_last_used(app)
     }
     fn now(&self) -> SystemTime {
@@ -1482,6 +1482,37 @@ fn check_path(
         &finding("x", rule, trash_action(&[p]), 1),
         cat.get(rule).unwrap(),
         &ctx,
+    )
+}
+
+/// Like [`check_path`] for an unused-apps finding: revalidation re-checks the
+/// app's last use, so the finding lists its `.app` (`bundle`) along with `p`.
+fn check_app_path(
+    cat: &Catalog,
+    env: &FakeEnv,
+    cfg: &Config,
+    bundle: &Path,
+    p: &Path,
+) -> Result<(), SkipReason> {
+    let ctx = ScanCtx { env, config: cfg };
+    let paths: Vec<&Path> = if p == bundle {
+        vec![p]
+    } else {
+        vec![bundle, p]
+    };
+    revalidate(
+        &finding("x", "apps", trash_action(&paths), 1),
+        cat.get("apps").unwrap(),
+        &ctx,
+    )
+}
+
+/// An `env` whose Spotlight indexes every volume, so `(null)` means "never used".
+fn indexed_env(home: &Path) -> FakeEnv {
+    env(home).with_command(
+        "/usr/bin/mdutil",
+        &["-s"],
+        out(true, "/:\n\tIndexing enabled. \n", ""),
     )
 }
 
@@ -1594,9 +1625,9 @@ fn unused_apps_scope() {
         "",
         r#"{ type = "unused_apps", apps = [{ name = "Foo", bundle = "Foo.app", leftovers = ["~/Library/Foo"] }] }"#,
     ));
-    let env = env(h).with_applications_dir(&apps);
+    let env = indexed_env(h).with_applications_dir(&apps);
     let cfg = Config::default_for(h);
-    let c = |path: &Path| check_path(&cat, "apps", &env, &cfg, path);
+    let c = |path: &Path| check_app_path(&cat, &env, &cfg, &apps.join("Foo.app"), path);
     assert_eq!(c(&apps.join("Foo.app")), Ok(()));
     assert_eq!(c(&h.join("Library/Foo")), Ok(()));
     assert_eq!(c(&h.join("Library/Foo/cache")), Ok(()));
@@ -1639,6 +1670,8 @@ fn unused_apps_leftover_symlink_traversal_is_rule_mismatch() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     let apps = h.join("Applications");
+    fs::create_dir_all(apps.join("Foo.app/Contents")).unwrap();
+    fs::write(apps.join("Foo.app/Contents/Info.plist"), "").unwrap();
     let projects = h.join("projects");
     blob(&projects.join("x"), 4096);
     let leftover = h.join("Library/Foo");
@@ -1652,9 +1685,9 @@ fn unused_apps_leftover_symlink_traversal_is_rule_mismatch() {
         "",
         r#"{ type = "unused_apps", apps = [{ name = "Foo", bundle = "Foo.app", leftovers = ["~/Library/Foo"] }] }"#,
     ));
-    let env = env(h).with_applications_dir(&apps);
+    let env = indexed_env(h).with_applications_dir(&apps);
     let cfg = Config::default_for(h);
-    let c = |path: &Path| check_path(&cat, "apps", &env, &cfg, path);
+    let c = |path: &Path| check_app_path(&cat, &env, &cfg, &apps.join("Foo.app"), path);
     assert_eq!(c(&leftover.join("cache/data")), Ok(()));
     assert_eq!(
         c(&leftover.join("data/x")),

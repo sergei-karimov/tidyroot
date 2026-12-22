@@ -1,6 +1,6 @@
 //! In-memory `Env` for tests.
 
-use crate::env::{CmdOutput, Env, ProcessInfo, run_command};
+use crate::env::{CmdOutput, Env, LastUsed, ProcessInfo, run_command};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,7 +22,7 @@ pub struct FakeEnv {
     whiches: Vec<String>,
     processes: Mutex<Vec<ProcessInfo>>,
     process_error: bool,
-    last_used: Vec<(PathBuf, SystemTime)>,
+    last_used: Vec<(PathBuf, LastUsed)>,
     now: Option<SystemTime>,
     applications_dirs: Vec<PathBuf>,
 }
@@ -69,8 +69,14 @@ impl FakeEnv {
         self
     }
 
-    pub fn with_last_used(mut self, app: &Path, t: SystemTime) -> Self {
-        self.last_used.push((app.to_path_buf(), t));
+    pub fn with_last_used(self, app: &Path, t: SystemTime) -> Self {
+        self.with_last_use(app, LastUsed::At(t))
+    }
+
+    /// Sets what `app_last_used(app)` returns; unset apps give `Never` (`(null)`).
+    /// The first registered value wins.
+    pub fn with_last_use(mut self, app: &Path, last: LastUsed) -> Self {
+        self.last_used.push((app.to_path_buf(), last));
         self
     }
 
@@ -161,11 +167,11 @@ impl Env for FakeEnv {
         Ok(self.processes.lock().unwrap().clone())
     }
 
-    fn app_last_used(&self, app: &Path) -> Option<SystemTime> {
+    fn app_last_used(&self, app: &Path) -> LastUsed {
         self.last_used
             .iter()
             .find(|(a, _)| a == app)
-            .map(|(_, t)| *t)
+            .map_or(LastUsed::Never, |(_, l)| *l)
     }
 
     fn now(&self) -> SystemTime {

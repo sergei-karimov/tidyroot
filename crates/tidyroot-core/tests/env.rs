@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use tidyroot_core::testenv::FakeEnv;
-use tidyroot_core::{CmdOutput, Env, ProcessInfo, SystemEnv, is_app_running};
+use tidyroot_core::{CmdOutput, Env, LastUsed, ProcessInfo, SystemEnv, is_app_running};
 
 fn p(s: &str) -> ProcessInfo {
     ProcessInfo {
@@ -99,8 +99,14 @@ fn fake_env_data() {
     assert_eq!(e.processes().unwrap().len(), 1);
     e.add_process("/x/y");
     assert_eq!(e.processes().unwrap().len(), 2);
-    assert_eq!(e.app_last_used(Path::new("/Applications/A.app")), Some(t));
-    assert_eq!(e.app_last_used(Path::new("/Applications/B.app")), None);
+    assert_eq!(
+        e.app_last_used(Path::new("/Applications/A.app")),
+        LastUsed::At(t)
+    );
+    assert_eq!(
+        e.app_last_used(Path::new("/Applications/B.app")),
+        LastUsed::Never
+    );
     assert_eq!(e.now(), t);
     assert_eq!(
         e.applications_dirs(),
