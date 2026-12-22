@@ -132,6 +132,61 @@ fn overlapping_roots_yield_one_finding() {
 }
 
 #[test]
+fn nested_roots_produce_no_duplicate_findings() {
+    let home = tempfile::tempdir().unwrap();
+    touch(home.path(), "source/repos/P/Cargo.toml");
+    touch(home.path(), "source/repos/P/target/x");
+    let found = scan_roots(
+        &rule(RUST),
+        home.path(),
+        &["source/repos", "source", "source/repos/P"],
+    );
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn case_spellings_of_one_root_produce_no_duplicates() {
+    let home = tempfile::tempdir().unwrap();
+    touch(home.path(), "source/repos/P/Cargo.toml");
+    touch(home.path(), "source/repos/P/target/x");
+    if !home.path().join("SOURCE").exists() {
+        return; // case-sensitive volume: the spellings are different folders
+    }
+    let found = scan_roots(
+        &rule(RUST),
+        home.path(),
+        &["source", "SOURCE", "Source/Repos"],
+    );
+    assert_eq!(
+        found.len(),
+        1,
+        "{:?}",
+        found.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn tilde_root_owns_its_artifacts() {
+    let home = tempfile::tempdir().unwrap();
+    touch(home.path(), "source/P/Cargo.toml");
+    touch(home.path(), "source/P/target/x");
+    let env = FakeEnv::new(home.path());
+    let config = Config {
+        project_roots: vec!["~/source".into()],
+        unused_app_days: 60,
+        permanent_delete: false,
+        language: None,
+    };
+    let ctx = ScanCtx {
+        env: &env,
+        config: &config,
+    };
+    let r = rule(RUST);
+    let target = home.path().join("source/P/target");
+    assert!(tidyroot_core::strategies::owns_path(&r, &target, &ctx));
+}
+
+#[test]
 fn skips_zero_byte_and_git_and_symlinks() {
     let home = tempfile::tempdir().unwrap();
     touch(home.path(), "source/empty/Cargo.toml");

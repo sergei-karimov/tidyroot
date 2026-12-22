@@ -8,6 +8,7 @@ pub mod versioned;
 pub mod vscode;
 pub mod worktrees;
 
+use crate::config::normalize_roots;
 use crate::env::Env;
 use crate::finding::{BlockReason, ScanCtx, ScanEvent};
 use crate::i18n::Localized;
@@ -61,9 +62,11 @@ pub fn owns_path(rule: &Rule, path: &Path, ctx: &ScanCtx) -> bool {
     let home = ctx.env.home();
     match rule.kind {
         Kind::Paths { .. } => paths::owns_path(rule, path, home),
-        Kind::ProjectArtifacts { .. } => {
-            artifacts::owns_path(rule, path, &ctx.config.project_roots)
-        }
+        Kind::ProjectArtifacts { .. } => artifacts::owns_path(
+            rule,
+            path,
+            &normalize_roots(&ctx.config.project_roots, home),
+        ),
         Kind::Versioned { .. } => versioned::owns_path(rule, path, home),
         Kind::VscodeObsolete { .. } => vscode::owns_path(rule, path, home),
         Kind::UnusedApps { .. } => {

@@ -260,56 +260,67 @@ fn roots_differing_only_in_case_are_one_root() {
     let home = tempfile::tempdir().unwrap();
     fs::create_dir(home.path().join("Projects")).unwrap();
     let (upper, lower) = (home.path().join("Projects"), home.path().join("projects"));
-    // One folder on a case-insensitive volume (APFS default); on a
-    // case-sensitive one the second spelling is a missing root with the
-    // same name ignoring case, so it is dropped as well.
-    let roots = normalize_roots(&[upper.clone(), lower], home.path());
-    assert_eq!(roots, vec![upper.clone()]);
-    // Missing roots are compared as written, case-insensitively, after `~`.
+    // One folder on a case-insensitive volume (APFS default): one identity.
+    if lower.exists() {
+        assert_eq!(
+            normalize_roots(&[upper.clone(), lower], home.path()),
+            vec![upper]
+        );
+    }
+    // Missing roots are compared byte for byte after `~`: case is kept.
     let missing = normalize_roots(
         &[
             home.path().join("Nope"),
-            "~/nope".into(),
+            "~/Nope".into(),
             home.path().join("nope"),
         ],
         home.path(),
     );
-    assert_eq!(missing, vec![home.path().join("Nope")]);
-    // The defaults list a folder once even when two spellings resolve to it.
-    let c = Config::default_for(home.path());
-    assert_eq!(c.project_roots, vec![upper]);
+    assert_eq!(
+        missing,
+        vec![home.path().join("Nope"), home.path().join("nope")]
+    );
 }
 
 #[test]
-fn nested_root_is_dropped() {
+fn distinct_case_dirs_on_case_sensitive_volume_both_scanned() {
     use tidyroot_core::config::normalize_roots;
     let home = tempfile::tempdir().unwrap();
-    let outer = home.path().join("src");
-    let inner = outer.join("app");
-    fs::create_dir_all(&inner).unwrap();
-    let other = home.path().join("code");
-    fs::create_dir(&other).unwrap();
-    let roots = normalize_roots(&[inner.clone(), other.clone(), outer.clone()], home.path());
-    assert_eq!(roots, vec![other, outer]);
+    let first = home.path().join("Proj/sub");
+    fs::create_dir_all(&first).unwrap();
+    // `PROJ/sub` lowercases to the same text as `Proj/sub`. On a
+    // case-sensitive volume it is its own folder; on a case-insensitive one
+    // `PROJ/sub/app` stands in for it: another folder with its own identity.
+    let second = if home.path().join("PROJ").exists() {
+        home.path().join("PROJ/sub/app")
+    } else {
+        home.path().join("PROJ/sub")
+    };
+    fs::create_dir_all(&second).unwrap();
+    let roots = normalize_roots(&[first.clone(), second.clone()], home.path());
+    assert_eq!(roots, vec![first, second]);
 }
 
 #[test]
-fn case_differing_nested_root_is_dropped() {
-    use tidyroot_core::config::normalize_roots;
+fn load_does_not_rewrite_roots() {
     let home = tempfile::tempdir().unwrap();
     fs::create_dir_all(home.path().join("Projects/app")).unwrap();
-    let (outer, inner) = (
-        home.path().join("Projects"),
-        home.path().join("projects/app"),
-    );
-    assert_eq!(
-        normalize_roots(&[outer.clone(), inner.clone()], home.path()),
-        vec![outer.clone()]
-    );
-    // Missing roots are compared lowercased.
-    let (m_outer, m_inner) = (home.path().join("Gone"), home.path().join("gone/app"));
-    assert_eq!(
-        normalize_roots(&[m_outer.clone(), m_inner], home.path()),
-        vec![m_outer]
-    );
+    let nested = home.path().join("Projects/app");
+    let path = home.path().join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            "project_roots = [\"~/Projects\", {:?}]\n",
+            nested.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let c = Config::load(&path, home.path());
+    let want = vec![std::path::PathBuf::from("~/Projects"), nested.clone()];
+    assert_eq!(c.project_roots, want);
+    c.save(&path).unwrap();
+    assert_eq!(Config::load(&path, home.path()).project_roots, want);
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("\"~/Projects\""), "{saved}");
+    assert!(saved.contains(nested.to_str().unwrap()), "{saved}");
 }

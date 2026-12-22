@@ -49,6 +49,7 @@ pub struct WorktreeStatus {
 }
 
 /// Directories containing a `.git` directory (not a `.git` file), at most 4 levels below a root.
+/// A repository reached from several roots is listed once, under the first path found.
 pub fn find_repos(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -60,7 +61,7 @@ pub fn find_repos(roots: &[PathBuf]) -> Vec<PathBuf> {
 
 fn walk(dir: &Path, depth: usize, seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
     let is_repo = std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_dir());
-    if is_repo && seen.insert(dir.to_path_buf()) {
+    if is_repo && seen.insert(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())) {
         out.push(dir.to_path_buf());
     }
     if depth >= MAX_DEPTH {
@@ -497,7 +498,9 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
                 Some(r) if !wt.starts_with(home) => home.join(r),
                 _ => wt,
             };
-            if !seen.insert(wt.clone()) || is_protected(&wt, home) {
+            // Keyed by canonical path: roots may reach one worktree under other spellings.
+            let canonical = wt.canonicalize().unwrap_or_else(|_| wt.clone());
+            if !seen.insert(canonical) || is_protected(&wt, home) {
                 continue;
             }
             let status = match worktree_status(env, &wt, &repo) {

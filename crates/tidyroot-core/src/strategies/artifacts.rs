@@ -19,6 +19,7 @@ struct Walk<'a> {
     rule: &'a Rule,
     home: &'a Path,
     specs: Vec<(&'a ArtifactSpec, Vec<Pattern>)>,
+    /// Canonical paths of the artifact dirs already reported in this scan.
     seen: HashSet<PathBuf>,
     out: &'a mut dyn FnMut(ScanEvent),
 }
@@ -143,7 +144,9 @@ impl Walk<'_> {
 
     fn report(&mut self, parent: &Path, name: &OsString, entries: &[(OsString, bool)]) {
         let path = parent.join(name);
-        if !self.seen.insert(path.clone()) || is_protected(&path, self.home) {
+        // Nested roots and other spellings of a root reach the same folder again.
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if !self.seen.insert(canonical) || is_protected(&path, self.home) {
             return;
         }
         let denied = std::fs::read_dir(&path)

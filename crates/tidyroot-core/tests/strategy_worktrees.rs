@@ -431,6 +431,78 @@ fn find_repos_rules() {
     assert_eq!(got, want);
 }
 
+#[test]
+fn deep_repo_under_nested_root_is_found() {
+    use tidyroot_core::config::normalize_roots;
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    // depth 6 below `a`: beyond its walk, but 2 below the nested root.
+    fs::create_dir_all(h.join("a/b/c/d/e/repo/.git")).unwrap();
+    let roots = normalize_roots(&[h.join("a"), h.join("a/b/c/d")], h);
+    assert_eq!(find_repos(&roots), vec![h.join("a/b/c/d/e/repo")]);
+}
+
+#[test]
+fn find_repos_lists_a_repo_once_across_spellings() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    fs::create_dir_all(h.join("src/app/.git")).unwrap();
+    if !h.join("SRC").exists() {
+        return; // case-sensitive volume: the spellings are different folders
+    }
+    let got = find_repos(&[h.join("src"), h.join("SRC"), h.join("Src/App")]);
+    assert_eq!(got, vec![h.join("src/app")]);
+}
+
+fn scan_roots(fx: &Fx, roots: Vec<PathBuf>) -> Vec<Finding> {
+    let env = FakeEnv::new(fx.h());
+    let cfg = Config {
+        project_roots: roots,
+        ..config(fx)
+    };
+    let ctx = ScanCtx {
+        env: &env,
+        config: &cfg,
+    };
+    let mut f = Vec::new();
+    worktrees::scan(&rule(), &ctx, &mut |e| {
+        if let ScanEvent::Finding(x) = e {
+            f.push(x)
+        }
+    });
+    f
+}
+
+#[test]
+fn nested_roots_produce_no_duplicate_findings() {
+    let fx = setup();
+    fx.pushed_worktree("wt");
+    let found = scan_roots(
+        &fx,
+        vec![fx.h().to_path_buf(), fx.src.clone(), fx.repo.clone()],
+    );
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn case_spellings_of_one_root_produce_no_duplicates() {
+    let fx = setup();
+    fx.pushed_worktree("wt");
+    if !fx.h().join("SRC").exists() {
+        return; // case-sensitive volume: the spellings are different folders
+    }
+    let found = scan_roots(
+        &fx,
+        vec![fx.src.clone(), fx.h().join("SRC"), fx.h().join("Src/Repo")],
+    );
+    assert_eq!(
+        found.len(),
+        1,
+        "{:?}",
+        found.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+}
+
 fn scan_with(fx: &Fx, env: &dyn Env) -> (Vec<Finding>, Vec<String>) {
     run_scan(fx, env)
 }
