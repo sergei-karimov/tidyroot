@@ -2388,6 +2388,36 @@ fn nested_repo_ignored_files_are_shown_and_revalidated() {
 }
 
 #[test]
+fn repo_inside_nested_repos_ignored_folder_is_revalidated() {
+    let fx = git_setup();
+    // `vendor/` is ignored by the outer worktree, `build/` by the nested `a`.
+    let common = fx.repo.join(".git/info/exclude");
+    fs::write(&common, "vendor\n").unwrap();
+    let a = fx.wt.join("vendor/a");
+    nested_clone(&fx, &a);
+    fs::write(a.join(".git/info/exclude"), "build\n").unwrap();
+    let b = a.join("build/b");
+    nested_clone(&fx, &b);
+    fs::write(b.join(".git/info/exclude"), "*.secret\n").unwrap();
+    let cat = rules(WT_RULE);
+    let env = env(fx.h());
+    let cfg = fx.config();
+    let findings = scan(&cat, &env, &cfg);
+    let outer = wt_finding(&findings, &fx);
+    assert_eq!(outer.blocked, None, "{:?}", outer.detail);
+    // An ignored file of the deeper repository not shown at scan blocks the clean.
+    fs::write(b.join("k.secret"), "SECRET=1").unwrap();
+    let r = run(std::slice::from_ref(&outer), &cat, &env, &cfg, false);
+    let _g = TrashGuard::of(&r.report);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::ChangedSinceScan)]
+    );
+    assert!(r.report.trashed.is_empty());
+    assert!(b.join("k.secret").exists());
+}
+
+#[test]
 fn nested_walk_skipped_when_outer_already_blocked() {
     let fx = git_setup();
     let inner = fx.wt.join("target/vendor/inner");

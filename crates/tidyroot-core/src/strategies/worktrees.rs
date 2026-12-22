@@ -309,12 +309,14 @@ fn nested_repos(wt: &Path) -> Result<Vec<PathBuf>, PathBuf> {
             if e.file_name() == ".git" {
                 continue;
             }
-            let is_dir = e.file_type().map_err(|_| e.path())?.is_dir();
-            if !is_dir {
+            // Does not follow symlinks: a link to a directory is not a directory here.
+            let meta = e.metadata().map_err(|_| e.path())?;
+            if !meta.is_dir() {
                 continue;
             }
             let sub = e.path();
-            let meta = std::fs::symlink_metadata(&sub).map_err(|_| sub.clone())?;
+            // Safety net for a directory reachable twice (bind mounts, nullfs);
+            // not expected to fire on APFS, where directories cannot be hardlinked.
             if !seen.insert((meta.dev(), meta.ino())) {
                 continue;
             }
