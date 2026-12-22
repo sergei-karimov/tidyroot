@@ -52,6 +52,8 @@ pub trait Env: Send + Sync {
     fn raw_app_last_used(&self, app: &Path) -> LastUsed;
     fn now(&self) -> SystemTime;
     fn applications_dirs(&self) -> Vec<PathBuf>;
+    /// The value of environment variable `name`; `None` when unset or not Unicode.
+    fn var(&self, name: &str) -> Option<String>;
 }
 
 /// True iff some process runs from `{app_name}.app` (main executable or a
@@ -195,6 +197,10 @@ impl Env for SystemEnv {
             PathBuf::from("/Applications"),
             self.home.join("Applications"),
         ]
+    }
+
+    fn var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
     }
 }
 

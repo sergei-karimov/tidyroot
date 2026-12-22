@@ -1,4 +1,5 @@
-//! Docker strategy: reclaimable space per `docker system df` group, cleaned by Docker's own prune commands.
+//! Docker strategy: reclaimable space per `docker system df` group, cleaned by
+//! Docker's own commands. Only a Docker on this Mac is scanned or cleaned.
 
 use crate::env::Env;
 use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
@@ -38,6 +39,8 @@ struct Group {
     ty: &'static str,
     key: &'static str,
     risk: Risk,
+    /// The whole command, or for the containers group its prefix: the ids
+    /// shown at scan follow it.
     args: &'static [&'static str],
 }
 
@@ -67,11 +70,85 @@ const GROUPS: [Group; 4] = [
         ty: "Containers",
         key: "containers",
         risk: Risk::Red,
-        args: &["container", "prune", "-f"],
+        args: &CONTAINER_RM,
     },
 ];
 
 const VOLUME_PRUNE: [&str; 4] = ["volume", "prune", "-a", "-f"];
+const CONTAINER_RM: [&str; 2] = ["container", "rm"];
+
+/// Lists the ids of the stopped containers, as `container rm` takes them.
+const STOPPED_IDS: [&str; 10] = [
+    "ps",
+    "-a",
+    "-q",
+    "--no-trunc",
+    "-f",
+    "status=exited",
+    "-f",
+    "status=created",
+    "-f",
+    "status=dead",
+];
+/// Lists the stopped containers as `<id> <names>`, for the detail lines.
+const STOPPED_NAMES: [&str; 11] = [
+    "ps",
+    "-a",
+    "--no-trunc",
+    "--format",
+    "{{.ID}} {{.Names}}",
+    "-f",
+    "status=exited",
+    "-f",
+    "status=created",
+    "-f",
+    "status=dead",
+];
+/// Prints the endpoint of the active Docker context.
+const CONTEXT_HOST: [&str; 4] = [
+    "context",
+    "inspect",
+    "--format",
+    "{{.Endpoints.docker.Host}}",
+];
+
+/// Where Docker commands would go.
+enum Endpoint {
+    Local,
+    Remote(String),
+    /// The endpoint could not be read: treated as not local.
+    Unknown,
+}
+
+/// Reads the Docker endpoint: `DOCKER_HOST` first (no command run when it is
+/// remote), then the active context. Only `unix://` sockets count as local.
+fn endpoint(env: &dyn Env) -> Endpoint {
+    if let Some(host) = env.var("DOCKER_HOST").filter(|h| !h.is_empty())
+        && !host.starts_with("unix://")
+    {
+        return Endpoint::Remote(host);
+    }
+    match env.run("docker", &CONTEXT_HOST, None) {
+        Ok(o) if o.success => match o.stdout.trim() {
+            "" => Endpoint::Unknown,
+            h if h.starts_with("unix://") => Endpoint::Local,
+            h => Endpoint::Remote(h.to_string()),
+        },
+        _ => Endpoint::Unknown,
+    }
+}
+
+/// A full container id as `docker ps -q --no-trunc` prints it: 64 lowercase hex digits.
+fn is_container_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The ids after `container rm`, if `args` is that command with at least one
+/// full id and nothing else.
+fn container_rm_ids(args: &[String]) -> Option<&[String]> {
+    let ids = args.strip_prefix(&CONTAINER_RM.map(String::from)[..])?;
+    (!ids.is_empty() && ids.iter().all(|id| is_container_id(id))).then_some(ids)
+}
 
 fn texts(key: &str) -> (Localized, Localized, Localized) {
     match key {
@@ -146,53 +223,116 @@ fn texts(key: &str) -> (Localized, Localized, Localized) {
     }
 }
 
-/// True iff `program args` is one of the prune commands this strategy emits.
+/// True iff `args` is exactly the fixed command of `g`.
+fn is_fixed_command(g: &Group, args: &[String]) -> bool {
+    g.args.iter().copied().eq(args.iter().map(String::as_str))
+}
+
+/// True iff `program args` is one of the commands this strategy emits: a fixed
+/// prune, or `container rm` followed by full container ids only.
 pub fn is_own_command(program: &str, args: &[String]) -> bool {
     program == "docker"
-        && GROUPS
-            .iter()
-            .any(|g| g.args.iter().copied().eq(args.iter().map(String::as_str)))
+        && (container_rm_ids(args).is_some()
+            || GROUPS
+                .iter()
+                .any(|g| g.args != CONTAINER_RM && is_fixed_command(g, args)))
 }
 
 /// Position of `program args` in the docker clean order (see [`GROUPS`]); 0 for
-/// any other command.
+/// any other command. Any `container rm …` takes the containers' place.
 pub fn clean_order(program: &str, args: &[String]) -> usize {
     if program != "docker" {
         return 0;
     }
     GROUPS
         .iter()
-        .position(|g| g.args.iter().copied().eq(args.iter().map(String::as_str)))
+        .position(|g| {
+            if g.args == CONTAINER_RM {
+                args.starts_with(&CONTAINER_RM.map(String::from))
+            } else {
+                is_fixed_command(g, args)
+            }
+        })
         .unwrap_or(0)
+}
+
+/// Non-empty trimmed lines of a successful `docker args` run; `None` if it failed.
+fn list(env: &dyn Env, args: &[&str]) -> Option<Vec<String>> {
+    env.run("docker", args, None)
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| {
+            o.stdout
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        })
+}
+
+/// Ids of the stopped containers; `None` if unreadable or any line is not a full id.
+fn stopped_containers(env: &dyn Env) -> Option<Vec<String>> {
+    list(env, &STOPPED_IDS).filter(|ids| ids.iter().all(|id| is_container_id(id)))
+}
+
+/// One detail line per stopped container: `<id> (<names>)`, or the bare id
+/// when its names cannot be read.
+fn container_lines(env: &dyn Env, ids: &[String]) -> Vec<Localized> {
+    let names = list(env, &STOPPED_NAMES).unwrap_or_default();
+    ids.iter()
+        .map(|id| {
+            let name = names.iter().find_map(|l| {
+                let (lid, n) = l.split_once(' ')?;
+                (lid == id && !n.trim().is_empty()).then(|| n.trim())
+            });
+            Localized::plain(match name {
+                Some(n) => format!("{id} ({n})"),
+                None => id.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The container id a detail line shows (its first word).
+fn shown_id(line: &Localized) -> &str {
+    line.en.split(' ').next().unwrap_or_default()
 }
 
 /// Names of the volumes `docker volume prune -a` would remove now; `None` if unreadable.
 fn dangling_volumes(env: &dyn Env) -> Option<Vec<String>> {
-    env.run(
-        "docker",
-        &["volume", "ls", "-q", "-f", "dangling=true"],
-        None,
-    )
-    .ok()
-    .filter(|o| o.success)
-    .map(|o| {
-        o.stdout
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect()
-    })
+    list(env, &["volume", "ls", "-q", "-f", "dangling=true"])
 }
 
-/// Re-check of a docker command right before it runs: the volume prune is
-/// refused if any volume it would remove now was not shown at scan (`shown`),
-/// or if the volume list cannot be read.
+/// Re-check of a docker command right before it runs. Every command is refused
+/// with `NoAccess` unless Docker still points at this Mac. The volume prune is
+/// refused if any volume it would remove now was not shown at scan (`shown`);
+/// `container rm` unless its ids are exactly the shown ones and all still
+/// stopped. A list that cannot be read refuses with `NoAccess`.
 pub fn revalidate_command(
     env: &dyn Env,
     args: &[String],
     shown: &[Localized],
 ) -> Option<BlockReason> {
+    if !matches!(endpoint(env), Endpoint::Local) {
+        return Some(BlockReason::NoAccess);
+    }
+    if let Some(ids) = container_rm_ids(args) {
+        let shown_ids: Vec<&str> = shown.iter().map(shown_id).collect();
+        let same = ids.len() == shown_ids.len()
+            && ids.iter().all(|id| shown_ids.contains(&id.as_str()))
+            && shown_ids.iter().all(|s| ids.iter().any(|id| id == s));
+        if !same {
+            return Some(BlockReason::ChangedSinceScan);
+        }
+        return match stopped_containers(env) {
+            None => Some(BlockReason::NoAccess),
+            Some(live) if ids.iter().any(|id| !live.contains(id)) => {
+                Some(BlockReason::ChangedSinceScan)
+            }
+            Some(_) => None,
+        };
+    }
     if !VOLUME_PRUNE
         .iter()
         .copied()
@@ -223,6 +363,37 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             message,
         });
     };
+    match endpoint(env) {
+        Endpoint::Local => {}
+        Endpoint::Remote(host) => {
+            notice(
+                out,
+                Localized {
+                    en: format!(
+                        "Docker points at a remote host ({host}); Tidyroot only cleans this Mac"
+                    ),
+                    ru: Some(format!(
+                        "Docker указывает на удалённый хост ({host}); Tidyroot очищает только этот Mac"
+                    )),
+                    et: Some(format!(
+                        "Docker osutab kaugmasinale ({host}); Tidyroot puhastab ainult seda Maci"
+                    )),
+                },
+            );
+            return;
+        }
+        Endpoint::Unknown => {
+            notice(
+                out,
+                loc(
+                    "Cannot tell which host Docker points at; Docker is skipped",
+                    "Не удалось определить, на какой хост указывает Docker; Docker пропущен",
+                    "Ei õnnestunud kindlaks teha, millisele masinale Docker osutab; Docker jäeti vahele",
+                ),
+            );
+            return;
+        }
+    }
     if !env.run("docker", &["info"], None).is_ok_and(|o| o.success) {
         notice(
             out,
@@ -267,14 +438,24 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
         }
     }
     for (g, bytes) in reclaimable {
-        let detail = if g.key == "volumes" {
-            dangling_volumes(env)
+        let mut args: Vec<String> = g.args.iter().map(|s| s.to_string()).collect();
+        let detail = match g.key {
+            "volumes" => dangling_volumes(env)
                 .unwrap_or_default()
                 .into_iter()
                 .map(Localized::plain)
-                .collect()
-        } else {
-            Vec::new()
+                .collect(),
+            "containers" => {
+                // Removed by the ids shown here, never by a prune of whatever
+                // is stopped at clean time.
+                let Some(ids) = stopped_containers(env).filter(|ids| !ids.is_empty()) else {
+                    continue;
+                };
+                let lines = container_lines(env, &ids);
+                args.extend(ids);
+                lines
+            }
+            _ => Vec::new(),
         };
         let (title, description, after_delete) = texts(g.key);
         out(ScanEvent::Finding(Finding {
@@ -291,7 +472,7 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             blocked: None,
             action: Action::Command {
                 program: "docker".into(),
-                args: g.args.iter().map(|s| s.to_string()).collect(),
+                args,
                 env: Vec::new(),
             },
             last_modified: None,

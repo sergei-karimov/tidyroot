@@ -25,6 +25,7 @@ pub struct FakeEnv {
     last_used: Vec<(PathBuf, LastUsed)>,
     now: Option<SystemTime>,
     applications_dirs: Vec<PathBuf>,
+    vars: Vec<(String, String)>,
 }
 
 impl FakeEnv {
@@ -39,6 +40,7 @@ impl FakeEnv {
             last_used: Vec::new(),
             now: None,
             applications_dirs: Vec::new(),
+            vars: Vec::new(),
         }
     }
 
@@ -87,6 +89,12 @@ impl FakeEnv {
 
     pub fn with_applications_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.applications_dirs.push(dir.into());
+        self
+    }
+
+    /// Sets environment variable `name` as `var` reports it; unset names give `None`.
+    pub fn with_var(mut self, name: &str, value: &str) -> Self {
+        self.vars.push((name.to_string(), value.to_string()));
         self
     }
 
@@ -180,5 +188,12 @@ impl Env for FakeEnv {
 
     fn applications_dirs(&self) -> Vec<PathBuf> {
         self.applications_dirs.clone()
+    }
+
+    fn var(&self, name: &str) -> Option<String> {
+        self.vars
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
     }
 }

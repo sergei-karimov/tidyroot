@@ -36,6 +36,7 @@ pub fn revalidate_command(
 ) -> Option<BlockReason> {
     match rule.kind {
         Kind::Docker if program == "docker" => docker::revalidate_command(env, args, detail),
+        Kind::Ollama if program == "ollama" => ollama::revalidate_command(env),
         _ => None,
     }
 }

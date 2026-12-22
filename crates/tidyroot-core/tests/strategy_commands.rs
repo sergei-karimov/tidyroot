@@ -5,7 +5,9 @@ use tidyroot_core::rules::{Risk, Rule, parse_rules};
 use tidyroot_core::strategies::docker::parse_docker_size;
 use tidyroot_core::strategies::{brew, docker, ollama};
 use tidyroot_core::testenv::FakeEnv;
-use tidyroot_core::{Action, Config, Finding, ScanCtx, ScanEvent};
+use tidyroot_core::{
+    Action, BlockReason, Config, Finding, ScanCtx, ScanEvent, SkipReason, revalidate,
+};
 
 /// The detail lines of `f` in `lang`.
 fn lines(f: &Finding, lang: Lang) -> Vec<String> {
@@ -77,10 +79,14 @@ fn parses_docker_sizes() {
 #[test]
 fn docker_not_running_gives_notice() {
     let home = tempfile::tempdir().unwrap();
-    let env =
-        FakeEnv::new(home.path())
-            .with_which("docker")
-            .with_command("docker", &["info"], fail());
+    let env = FakeEnv::new(home.path())
+        .with_which("docker")
+        .with_command(
+            "docker",
+            &["context", "inspect"],
+            ok("unix:///var/run/docker.sock\n"),
+        )
+        .with_command("docker", &["info"], fail());
     let (f, n) = run(docker::scan, &rule("docker", "docker"), &env);
     assert!(f.is_empty());
     assert_eq!(n, vec!["Docker is not running".to_string()]);
@@ -93,10 +99,30 @@ not json at all
 {"Type":"Build Cache","Size":"2GB","Reclaimable":"2GB"}
 "#;
 
+const ID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// A local Docker (unix socket context) reporting `df`, with stopped containers
+/// `ID_A` (named `web`) and `ID_B` (name unreadable).
 fn docker_env(home: &std::path::Path, df: &str) -> FakeEnv {
     FakeEnv::new(home)
         .with_which("docker")
+        .with_command(
+            "docker",
+            &["context", "inspect"],
+            ok("unix:///var/run/docker.sock\n"),
+        )
         .with_command("docker", &["info"], ok(""))
+        .with_command(
+            "docker",
+            &["ps", "-a", "-q"],
+            ok(&format!("{ID_A}\n{ID_B}\n")),
+        )
+        .with_command(
+            "docker",
+            &["ps", "-a", "--no-trunc"],
+            ok(&format!("{ID_A} web\n")),
+        )
         .with_command("docker", &["system", "df"], ok(df))
         .with_command("docker", &["volume", "ls"], ok("vol_a\nvol_b\n"))
 }
@@ -165,10 +191,163 @@ fn docker_containers_are_red() {
         f[0].action,
         Action::Command {
             program: "docker".into(),
-            args: ["container", "prune", "-f"].map(String::from).to_vec(),
+            args: ["container", "rm", ID_A, ID_B].map(String::from).to_vec(),
             env: Vec::new(),
         }
     );
+    assert_eq!(
+        lines(&f[0], Lang::En),
+        [format!("{ID_A} (web)"), ID_B.to_string()]
+    );
+    let ps: Vec<_> = env
+        .runs()
+        .into_iter()
+        .filter(|r| r.args.first().is_some_and(|a| a == "ps") && r.args.contains(&"-q".into()))
+        .collect();
+    assert_eq!(
+        ps[0].args,
+        [
+            "ps",
+            "-a",
+            "-q",
+            "--no-trunc",
+            "-f",
+            "status=exited",
+            "-f",
+            "status=created",
+            "-f",
+            "status=dead"
+        ]
+    );
+}
+
+#[test]
+fn docker_unreadable_container_list_gives_no_container_finding() {
+    let home = tempfile::tempdir().unwrap();
+    let df = r#"{"Type":"Containers","Size":"10MB","Reclaimable":"10MB (100%)"}"#;
+    let env = FakeEnv::new(home.path())
+        .with_which("docker")
+        .with_command("docker", &["ps", "-a", "-q"], fail())
+        .with_command(
+            "docker",
+            &["context", "inspect"],
+            ok("unix:///var/run/docker.sock\n"),
+        )
+        .with_command("docker", &["info"], ok(""))
+        .with_command("docker", &["system", "df"], ok(df));
+    let (f, _) = run(docker::scan, &rule("docker", "docker"), &env);
+    assert!(f.is_empty(), "{f:?}");
+}
+
+/// Scans `r` locally, then re-checks every finding against `remote`.
+fn revalidate_against(
+    r: &Rule,
+    local: &[Finding],
+    remote: &FakeEnv,
+) -> Vec<Result<(), SkipReason>> {
+    let config = Config::default_for(tidyroot_core::Env::home(remote));
+    let ctx = ScanCtx {
+        env: remote,
+        config: &config,
+    };
+    local.iter().map(|f| revalidate(f, r, &ctx)).collect()
+}
+
+fn no_access() -> Result<(), SkipReason> {
+    Err(SkipReason::Blocked(BlockReason::NoAccess))
+}
+
+const ALL_GROUPS: &str = r#"{"Type":"Images","Size":"3GB","Reclaimable":"1GB (90%)"}
+{"Type":"Containers","Size":"10MB","Reclaimable":"10MB (100%)"}
+{"Type":"Local Volumes","Size":"1GB","Reclaimable":"500MB (50%)"}
+{"Type":"Build Cache","Size":"2GB","Reclaimable":"2GB"}
+"#;
+
+#[test]
+fn docker_host_tcp_is_skipped() {
+    let home = tempfile::tempdir().unwrap();
+    let r = rule("docker", "docker");
+    let env = docker_env(home.path(), ALL_GROUPS).with_var("DOCKER_HOST", "tcp://10.0.0.5:2376");
+    let (f, n) = run(docker::scan, &r, &env);
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(
+        n,
+        ["Docker points at a remote host (tcp://10.0.0.5:2376); Tidyroot only cleans this Mac"]
+    );
+    assert!(env.runs().is_empty(), "{:?}", env.runs());
+    let local = docker_env(home.path(), ALL_GROUPS);
+    let (shown, _) = run(docker::scan, &r, &local);
+    assert_eq!(shown.len(), 4);
+    let remote = docker_env(home.path(), ALL_GROUPS).with_var("DOCKER_HOST", "tcp://10.0.0.5:2376");
+    assert_eq!(
+        revalidate_against(&r, &shown, &remote),
+        vec![no_access(); 4]
+    );
+    assert!(remote.runs().is_empty(), "{:?}", remote.runs());
+}
+
+#[test]
+fn docker_context_ssh_is_skipped() {
+    let home = tempfile::tempdir().unwrap();
+    let r = rule("docker", "docker");
+    let ssh = |home: &std::path::Path| {
+        FakeEnv::new(home)
+            .with_which("docker")
+            .with_command(
+                "docker",
+                &["context", "inspect"],
+                ok("ssh://me@build-box\n"),
+            )
+            .with_command("docker", &[], ok(ALL_GROUPS))
+    };
+    let env = ssh(home.path());
+    let (f, n) = run(docker::scan, &r, &env);
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(
+        n,
+        ["Docker points at a remote host (ssh://me@build-box); Tidyroot only cleans this Mac"]
+    );
+    let other: Vec<_> = env
+        .runs()
+        .into_iter()
+        .filter(|x| x.args.first().is_none_or(|a| a != "context"))
+        .collect();
+    assert!(other.is_empty(), "{other:?}");
+    let (shown, _) = run(docker::scan, &r, &docker_env(home.path(), ALL_GROUPS));
+    assert_eq!(shown.len(), 4);
+    let remote = ssh(home.path());
+    assert_eq!(
+        revalidate_against(&r, &shown, &remote),
+        vec![no_access(); 4]
+    );
+    assert!(
+        remote
+            .runs()
+            .iter()
+            .all(|x| x.args.first().is_some_and(|a| a == "context")),
+        "{:?}",
+        remote.runs()
+    );
+    // An endpoint that cannot be read is not assumed local.
+    let unreadable = FakeEnv::new(home.path())
+        .with_which("docker")
+        .with_command("docker", &["context", "inspect"], fail())
+        .with_command("docker", &[], ok(ALL_GROUPS));
+    assert!(run(docker::scan, &r, &unreadable).0.is_empty());
+    assert_eq!(
+        revalidate_against(&r, &shown, &unreadable),
+        vec![no_access(); 4]
+    );
+}
+
+#[test]
+fn docker_host_unix_is_scanned() {
+    let home = tempfile::tempdir().unwrap();
+    let env = docker_env(home.path(), ALL_GROUPS)
+        .with_var("DOCKER_HOST", "unix:///Users/me/.docker/run/docker.sock");
+    let (f, n) = run(docker::scan, &rule("docker", "docker"), &env);
+    assert!(n.is_empty(), "{n:?}");
+    assert_eq!(f.len(), 4);
 }
 
 #[test]
@@ -277,4 +456,56 @@ fn ollama_not_running_notice() {
     assert!(f.is_empty());
     assert_eq!(n.len(), 1);
     assert!(n[0].contains("Ollama is not running"));
+}
+
+fn ollama_env(home: &std::path::Path) -> FakeEnv {
+    FakeEnv::new(home).with_which("ollama").with_command(
+        "ollama",
+        &["list"],
+        ok("NAME ID SIZE MODIFIED\nllama3:8b abc 4.7 GB 2 months ago\n"),
+    )
+}
+
+#[test]
+fn ollama_remote_host_is_skipped() {
+    let home = tempfile::tempdir().unwrap();
+    let r = rule("ollama", "ollama");
+    let (shown, _) = run(ollama::scan, &r, &ollama_env(home.path()));
+    assert_eq!(shown.len(), 1);
+    for host in ["http://gpu-box:11434", "gpu-box", "10.0.0.7:11434"] {
+        let env = ollama_env(home.path()).with_var("OLLAMA_HOST", host);
+        let (f, n) = run(ollama::scan, &r, &env);
+        assert!(f.is_empty(), "{host}: {f:?}");
+        assert_eq!(
+            n,
+            [format!(
+                "Ollama points at a remote host ({host}); Tidyroot only cleans this Mac"
+            )]
+        );
+        assert_eq!(revalidate_against(&r, &shown, &env), vec![no_access()]);
+        assert!(env.runs().is_empty(), "{host}: {:?}", env.runs());
+    }
+}
+
+#[test]
+fn ollama_localhost_with_port_is_scanned() {
+    let home = tempfile::tempdir().unwrap();
+    let r = rule("ollama", "ollama");
+    let (shown, _) = run(ollama::scan, &r, &ollama_env(home.path()));
+    for host in [
+        "localhost:11434",
+        "http://localhost:11434",
+        "127.0.0.1",
+        "https://127.0.0.1:11434/",
+        "::1",
+        "[::1]:11434",
+        "http://[::1]:11434",
+        "LOCALHOST",
+    ] {
+        let env = ollama_env(home.path()).with_var("OLLAMA_HOST", host);
+        let (f, n) = run(ollama::scan, &r, &env);
+        assert!(n.is_empty(), "{host}: {n:?}");
+        assert_eq!(f.len(), 1, "{host}");
+        assert_eq!(revalidate_against(&r, &shown, &env), vec![Ok(())], "{host}");
+    }
 }

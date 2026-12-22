@@ -112,6 +112,18 @@ fn docker_rule() -> String {
 
 const DOCKER_BUILD: [&str; 4] = ["builder", "prune", "-a", "-f"];
 
+/// `docker context inspect` output of a Docker on this Mac.
+const LOCAL_SOCK: &str = "unix:///var/run/docker.sock\n";
+
+/// [`env`] with a `docker` on PATH whose active context is a local socket.
+fn docker_env(home: &Path) -> FakeEnv {
+    env(home).with_which("docker").with_command(
+        "docker",
+        &["context", "inspect"],
+        out(true, LOCAL_SOCK, ""),
+    )
+}
+
 fn docker_cmd() -> Action {
     Action::Command {
         program: "docker".into(),
@@ -626,7 +638,7 @@ fn process_list_failure_blocks_every_action() {
     let home = tempfile::tempdir().unwrap();
     let target = home.path().join("tool");
     blob(&target, 4096);
-    let env = env(home.path()).with_which("docker").with_process_error();
+    let env = docker_env(home.path()).with_process_error();
     let cat = rules(&paths_rule("c", "~/tool", ""));
     let cfg = Config::default_for(home.path());
     let cmd = Action::Command {
@@ -715,7 +727,7 @@ fn blocked_at_scan_never_executed() {
 #[test]
 fn command_failure_reported() {
     let home = tempfile::tempdir().unwrap();
-    let env = env(home.path()).with_which("docker").with_command(
+    let env = docker_env(home.path()).with_command(
         "docker",
         &["builder", "prune"],
         out(false, "", "daemon down"),
@@ -734,11 +746,8 @@ fn command_failure_reported() {
 #[test]
 fn command_success_frees_reported_bytes() {
     let home = tempfile::tempdir().unwrap();
-    let env = env(home.path()).with_which("docker").with_command(
-        "docker",
-        &["builder", "prune"],
-        out(true, "ok", ""),
-    );
+    let env =
+        docker_env(home.path()).with_command("docker", &["builder", "prune"], out(true, "ok", ""));
     let cat = rules(&docker_rule());
     let cfg = Config::default_for(home.path());
     let cmd = |p: &str| Action::Command {
@@ -804,9 +813,7 @@ fn order_commands_then_worktrees_then_trash_largest_first() {
     let (small, big) = (home.path().join("small"), home.path().join("big"));
     blob(&small, 4096);
     blob(&big, 4096);
-    let env = env(home.path())
-        .with_which("docker")
-        .with_command("docker", &[], out(true, "", ""));
+    let env = docker_env(home.path()).with_command("docker", &[], out(true, "", ""));
     let cat = rules(&format!(
         "{}{}",
         paths_rule_n("c", &["~/small", "~/big"], ""),
@@ -852,13 +859,15 @@ fn docker_finding(key: &str, args: &[&str], bytes: u64, detail: &[&str]) -> Find
 }
 
 const VOLUME_PRUNE: [&str; 4] = ["volume", "prune", "-a", "-f"];
-const CONTAINER_PRUNE: [&str; 3] = ["container", "prune", "-f"];
 
-/// The docker prune commands `env` ran, as `args[0]` (`volume`, `container`, ...).
+/// The docker clean commands (`prune`, `container rm`) `env` ran, as `args[0]`
+/// (`volume`, `container`, ...).
 fn prunes_run(env: &FakeEnv) -> Vec<String> {
     env.runs()
         .into_iter()
-        .filter(|r| r.program == "docker" && r.args.get(1).is_some_and(|a| a == "prune"))
+        .filter(|r| {
+            r.program == "docker" && r.args.get(1).is_some_and(|a| a == "prune" || a == "rm")
+        })
         .map(|r| r.args[0].clone())
         .collect()
 }
@@ -866,15 +875,19 @@ fn prunes_run(env: &FakeEnv) -> Vec<String> {
 #[test]
 fn docker_volumes_pruned_before_containers() {
     let home = tempfile::tempdir().unwrap();
-    let env = env(home.path())
-        .with_which("docker")
+    let env = docker_env(home.path())
         .with_command("docker", &["volume", "ls"], out(true, "vol_a\n", ""))
+        .with_command(
+            "docker",
+            &["ps", "-a", "-q"],
+            out(true, &format!("{ID_A}\n"), ""),
+        )
         .with_command("docker", &[], out(true, "", ""));
     let cat = rules(&docker_rule());
     let cfg = Config::default_for(home.path());
     // Containers are the largest: bytes order alone would prune them first.
     let fs_ = [
-        docker_finding("containers", &CONTAINER_PRUNE, 9000, &[]),
+        docker_finding("containers", &["container", "rm", ID_A], 9000, &[ID_A]),
         docker_finding("build-cache", &DOCKER_BUILD, 500, &[]),
         docker_finding("images", &["image", "prune", "-a", "-f"], 1000, &[]),
         docker_finding("volumes", &VOLUME_PRUNE, 10, &["vol_a"]),
@@ -891,8 +904,7 @@ fn docker_volumes_pruned_before_containers() {
 #[test]
 fn docker_volume_list_grown_since_scan_is_skipped() {
     let home = tempfile::tempdir().unwrap();
-    let env = env(home.path())
-        .with_which("docker")
+    let env = docker_env(home.path())
         .with_command(
             "docker",
             &["volume", "ls"],
@@ -914,8 +926,7 @@ fn docker_volume_list_grown_since_scan_is_skipped() {
 #[test]
 fn docker_volume_list_unreadable_is_skipped() {
     let home = tempfile::tempdir().unwrap();
-    let env = env(home.path())
-        .with_which("docker")
+    let env = docker_env(home.path())
         .with_command("docker", &["volume", "ls"], out(false, "", "daemon down"))
         .with_command("docker", &[], out(true, "", ""));
     let cat = rules(&docker_rule());
@@ -927,6 +938,119 @@ fn docker_volume_list_unreadable_is_skipped() {
         vec![SkipReason::Blocked(BlockReason::NoAccess)]
     );
     assert!(prunes_run(&env).is_empty(), "{:?}", env.runs());
+}
+
+const ID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const ID_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+/// A local Docker whose stopped containers are `stopped`, with one reclaimable
+/// container group; any other docker command succeeds.
+fn containers_env(home: &Path, stopped: &[&str]) -> FakeEnv {
+    let ids: String = stopped.iter().map(|id| format!("{id}\n")).collect();
+    docker_env(home)
+        .with_command(
+            "docker",
+            &["system", "df"],
+            out(
+                true,
+                r#"{"Type":"Containers","Size":"10MB","Reclaimable":"10MB (100%)"}"#,
+                "",
+            ),
+        )
+        .with_command("docker", &["ps", "-a", "-q"], out(true, &ids, ""))
+        .with_command("docker", &[], out(true, "", ""))
+}
+
+/// The `docker container rm` commands `env` ran, as their argument lists.
+fn container_rms(env: &FakeEnv) -> Vec<Vec<String>> {
+    env.runs()
+        .into_iter()
+        .filter(|r| r.program == "docker" && r.args.starts_with(&["container".into(), "rm".into()]))
+        .map(|r| r.args)
+        .collect()
+}
+
+#[test]
+fn containers_removed_by_shown_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let env = containers_env(home.path(), &[ID_A, ID_B]);
+    let cat = rules(&docker_rule());
+    let cfg = Config::default_for(home.path());
+    let findings = scan(&cat, &env, &cfg);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let r = run(&findings, &cat, &env, &cfg, false);
+    assert!(r.report.failed.is_empty(), "{:?}", r.report.failed);
+    assert!(r.report.skipped.is_empty(), "{:?}", r.report.skipped);
+    assert_eq!(container_rms(&env), [["container", "rm", ID_A, ID_B]]);
+    assert!(
+        env.runs().iter().all(|x| !x.args.contains(&"prune".into())),
+        "{:?}",
+        env.runs()
+    );
+}
+
+#[test]
+fn container_rm_with_unshown_id_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let live = containers_env(home.path(), &[ID_A, ID_B]);
+    let cat = rules(&docker_rule());
+    let cfg = Config::default_for(home.path());
+    let changed = SkipReason::Blocked(BlockReason::ChangedSinceScan);
+    // An id in the command that the detail lines did not show.
+    let unshown = docker_finding("containers", &["container", "rm", ID_A, ID_B], 10, &[ID_A]);
+    // Shown lines that the command does not match one for one.
+    let fewer = docker_finding("containers", &["container", "rm", ID_A], 10, &[ID_A, ID_B]);
+    let twice = docker_finding(
+        "containers",
+        &["container", "rm", ID_A, ID_A],
+        10,
+        &[ID_A, ID_B],
+    );
+    let r = run(&[unshown, fewer, twice], &cat, &live, &cfg, false);
+    assert_eq!(skipped(&r.report), vec![changed; 3]);
+    assert!(container_rms(&live).is_empty(), "{:?}", live.runs());
+    // A container list that cannot be read refuses too.
+    let unreadable = docker_env(home.path())
+        .with_command("docker", &["ps"], out(false, "", "daemon down"))
+        .with_command("docker", &[], out(true, "", ""));
+    let f = docker_finding("containers", &["container", "rm", ID_A], 10, &[ID_A]);
+    let r = run(&[f], &cat, &unreadable, &cfg, false);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::NoAccess)]
+    );
+    assert!(container_rms(&unreadable).is_empty());
+    // Only full container ids are accepted after `container rm`.
+    for args in [
+        &["container", "rm", "-f", ID_A][..],
+        &["container", "rm", "aaaa"],
+        &["container", "rm"],
+        &["container", "prune", "-f"],
+    ] {
+        let f = docker_finding("containers", args, 10, &[ID_A]);
+        let r = run(&[f], &cat, &live, &cfg, false);
+        assert_eq!(
+            skipped(&r.report),
+            vec![SkipReason::Blocked(BlockReason::RuleMismatch)],
+            "{args:?}"
+        );
+    }
+    assert!(container_rms(&live).is_empty(), "{:?}", live.runs());
+}
+
+#[test]
+fn new_stopped_container_after_scan_is_not_removed() {
+    let home = tempfile::tempdir().unwrap();
+    let cat = rules(&docker_rule());
+    let cfg = Config::default_for(home.path());
+    let findings = scan(&cat, &containers_env(home.path(), &[ID_A]), &cfg);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let later = containers_env(home.path(), &[ID_C, ID_A]);
+    let r = run(&findings, &cat, &later, &cfg, false);
+    assert!(r.report.failed.is_empty(), "{:?}", r.report.failed);
+    assert!(r.report.skipped.is_empty(), "{:?}", r.report.skipped);
+    assert_eq!(container_rms(&later), [["container", "rm", ID_A]]);
 }
 
 #[test]
@@ -1222,8 +1346,7 @@ fn command_not_matching_rule_is_not_run() {
     let home = tempfile::tempdir().unwrap();
     let victim = home.path().join("victim");
     blob(&victim, 4096);
-    let env = env(home.path())
-        .with_which("docker")
+    let env = docker_env(home.path())
         .with_which("rm")
         .with_command("docker", &[], out(true, "", ""))
         .with_command("rm", &[], out(true, "", ""));
@@ -1265,10 +1388,9 @@ fn command_not_matching_rule_is_not_run() {
 #[test]
 fn commands_of_each_strategy_are_accepted() {
     let home = tempfile::tempdir().unwrap();
-    let env = env(home.path())
+    let env = docker_env(home.path())
         .with_which("brew")
-        .with_which("ollama")
-        .with_which("docker");
+        .with_which("ollama");
     let cat = rules(&format!(
         "{}{}{}",
         rule_toml("brew", "", r#"{ type = "brew" }"#),
@@ -1433,6 +1555,9 @@ impl Env for AppearDuringCheck {
     }
     fn applications_dirs(&self) -> Vec<PathBuf> {
         self.inner.applications_dirs()
+    }
+    fn var(&self, name: &str) -> Option<String> {
+        self.inner.var(name)
     }
 }
 
