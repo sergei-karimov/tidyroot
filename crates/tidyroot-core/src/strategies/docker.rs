@@ -35,6 +35,20 @@ fn loc(en: &str, ru: &str, et: &str) -> Localized {
     }
 }
 
+/// Notice that `product` (Docker, Ollama) points at `host`, which is not this
+/// Mac, so it is neither scanned nor cleaned.
+pub(crate) fn remote_host_notice(product: &str, host: &str) -> Localized {
+    Localized {
+        en: format!("{product} points at a remote host ({host}); Tidyroot only cleans this Mac"),
+        ru: Some(format!(
+            "{product} указывает на удалённый хост ({host}); Tidyroot очищает только этот Mac"
+        )),
+        et: Some(format!(
+            "{product} osutab kaugmasinale ({host}); Tidyroot puhastab ainult seda Maci"
+        )),
+    }
+}
+
 struct Group {
     ty: &'static str,
     key: &'static str,
@@ -366,20 +380,7 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
     match endpoint(env) {
         Endpoint::Local => {}
         Endpoint::Remote(host) => {
-            notice(
-                out,
-                Localized {
-                    en: format!(
-                        "Docker points at a remote host ({host}); Tidyroot only cleans this Mac"
-                    ),
-                    ru: Some(format!(
-                        "Docker указывает на удалённый хост ({host}); Tidyroot очищает только этот Mac"
-                    )),
-                    et: Some(format!(
-                        "Docker osutab kaugmasinale ({host}); Tidyroot puhastab ainult seda Maci"
-                    )),
-                },
-            );
+            notice(out, remote_host_notice("Docker", &host));
             return;
         }
         Endpoint::Unknown => {

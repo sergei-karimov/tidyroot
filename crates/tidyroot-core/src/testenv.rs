@@ -93,6 +93,7 @@ impl FakeEnv {
     }
 
     /// Sets environment variable `name` as `var` reports it; unset names give `None`.
+    /// The first registered value wins: a later `with_var` for the same name is ignored.
     pub fn with_var(mut self, name: &str, value: &str) -> Self {
         self.vars.push((name.to_string(), value.to_string()));
         self

@@ -1040,6 +1040,27 @@ fn container_rm_with_unshown_id_is_refused() {
 }
 
 #[test]
+fn shown_container_no_longer_stopped_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    // B was restarted (or removed) after the scan: only A is still stopped.
+    let live = containers_env(home.path(), &[ID_A]);
+    let cat = rules(&docker_rule());
+    let cfg = Config::default_for(home.path());
+    let f = docker_finding(
+        "containers",
+        &["container", "rm", ID_A, ID_B],
+        10,
+        &[ID_A, ID_B],
+    );
+    let r = run(&[f], &cat, &live, &cfg, false);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::ChangedSinceScan)]
+    );
+    assert!(container_rms(&live).is_empty(), "{:?}", live.runs());
+}
+
+#[test]
 fn new_stopped_container_after_scan_is_not_removed() {
     let home = tempfile::tempdir().unwrap();
     let cat = rules(&docker_rule());

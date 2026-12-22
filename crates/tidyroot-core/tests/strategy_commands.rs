@@ -501,11 +501,100 @@ fn ollama_localhost_with_port_is_scanned() {
         "[::1]:11434",
         "http://[::1]:11434",
         "LOCALHOST",
+        // Bind-all addresses: the client still reaches this Mac.
+        "0.0.0.0",
+        "0.0.0.0:11434",
+        "http://0.0.0.0:11434",
+        "[::]",
+        "[::]:11434",
+        "http://[::]:11434",
     ] {
         let env = ollama_env(home.path()).with_var("OLLAMA_HOST", host);
         let (f, n) = run(ollama::scan, &r, &env);
         assert!(n.is_empty(), "{host}: {n:?}");
         assert_eq!(f.len(), 1, "{host}");
         assert_eq!(revalidate_against(&r, &shown, &env), vec![Ok(())], "{host}");
+    }
+}
+
+#[test]
+fn docker_host_empty_counts_as_unset() {
+    let home = tempfile::tempdir().unwrap();
+    let env = docker_env(home.path(), ALL_GROUPS).with_var("DOCKER_HOST", "");
+    let (f, n) = run(docker::scan, &rule("docker", "docker"), &env);
+    assert!(n.is_empty(), "{n:?}");
+    assert_eq!(f.len(), 4);
+}
+
+#[test]
+fn docker_unknown_endpoint_notice_in_all_languages() {
+    let home = tempfile::tempdir().unwrap();
+    let env = FakeEnv::new(home.path())
+        .with_which("docker")
+        .with_command("docker", &["context", "inspect"], fail())
+        .with_command("docker", &[], ok(ALL_GROUPS));
+    let config = Config::default_for(home.path());
+    let ctx = ScanCtx {
+        env: &env,
+        config: &config,
+    };
+    let mut notices = Vec::new();
+    let mut findings = 0;
+    docker::scan(&rule("docker", "docker"), &ctx, &mut |e| match e {
+        ScanEvent::Finding(_) => findings += 1,
+        ScanEvent::Notice { message, .. } => notices.push(message),
+    });
+    assert_eq!(findings, 0);
+    assert_eq!(notices.len(), 1);
+    let m = &notices[0];
+    assert_eq!(
+        [m.get(Lang::En), m.get(Lang::Ru), m.get(Lang::Et)],
+        [
+            "Cannot tell which host Docker points at; Docker is skipped",
+            "Не удалось определить, на какой хост указывает Docker; Docker пропущен",
+            "Ei õnnestunud kindlaks teha, millisele masinale Docker osutab; Docker jäeti vahele",
+        ]
+    );
+    assert!(m.ru.is_some() && m.et.is_some());
+}
+
+#[test]
+fn remote_host_notice_names_product_in_all_languages() {
+    let home = tempfile::tempdir().unwrap();
+    let config = Config::default_for(home.path());
+    let docker = docker_env(home.path(), ALL_GROUPS).with_var("DOCKER_HOST", "tcp://box:2376");
+    let ollama = ollama_env(home.path()).with_var("OLLAMA_HOST", "box:11434");
+    type Scan = fn(&Rule, &ScanCtx, &mut dyn FnMut(ScanEvent));
+    let cases: [(&FakeEnv, Scan, &str, &str); 2] = [
+        (&docker, docker::scan, "Docker", "tcp://box:2376"),
+        (&ollama, ollama::scan, "Ollama", "box:11434"),
+    ];
+    for (env, scan, product, host) in cases {
+        let ctx = ScanCtx {
+            env,
+            config: &config,
+        };
+        let mut notices = Vec::new();
+        scan(&rule("x", "docker"), &ctx, &mut |e| {
+            if let ScanEvent::Notice { message, .. } = e {
+                notices.push(message);
+            }
+        });
+        assert_eq!(notices.len(), 1, "{product}");
+        let m = &notices[0];
+        assert_eq!(
+            [m.get(Lang::En), m.get(Lang::Ru), m.get(Lang::Et)].map(String::from),
+            [
+                format!(
+                    "{product} points at a remote host ({host}); Tidyroot only cleans this Mac"
+                ),
+                format!(
+                    "{product} указывает на удалённый хост ({host}); Tidyroot очищает только этот Mac"
+                ),
+                format!(
+                    "{product} osutab kaugmasinale ({host}); Tidyroot puhastab ainult seda Maci"
+                ),
+            ]
+        );
     }
 }
