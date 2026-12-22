@@ -49,6 +49,8 @@ pub fn assert_all_git_hardened(env: &FakeEnv) {
             ("GIT_CONFIG_NOSYSTEM", "1"),
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_ALLOW_PROTOCOL", ""),
         ] {
             assert!(
                 r.env.iter().any(|(k, v)| (k.as_str(), v.as_str()) == kv),

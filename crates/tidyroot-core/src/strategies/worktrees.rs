@@ -127,13 +127,32 @@ fn unsafe_state(msg: String) -> io::Error {
     io::Error::other(msg)
 }
 
-/// Refuses a repository that defines a git filter driver anywhere but in the
-/// user's own global config (its `.git/config`, a file that one includes, a
-/// per-worktree config or the environment). `status` runs the clean filter of
-/// any file whose stat data changed, and a driver's name is arbitrary, so it
-/// cannot be switched off by a `-c` override. Reading config runs nothing.
-fn check_filters(env: &dyn Env, wt: &Path) -> io::Result<()> {
-    // Exits 0 whether or not filters exist: any failure refuses (fail closed).
+/// Why a config entry outside the user's global config makes a repository
+/// uninspectable, or `None` when it does not. `key` is as `git config --list`
+/// prints it (section and variable lowercased).
+fn foreign_config_risk(key: &str) -> Option<&'static str> {
+    if key.starts_with("filter.") {
+        // `status` runs the clean filter of any file whose stat data changed,
+        // and a driver's name is arbitrary, so no `-c` override switches it off.
+        Some("defines a git filter driver")
+    } else if key == "extensions.partialclone"
+        || (key.starts_with("remote.") && key.ends_with(".promisor"))
+    {
+        // A missing object would be fetched lazily, running the repository's
+        // remote commands. `GIT_NO_LAZY_FETCH` stops that too; this refuses
+        // the repository before git is asked to read it.
+        Some("is a partial clone")
+    } else {
+        None
+    }
+}
+
+/// Refuses a repository whose config, anywhere but in the user's own global
+/// config (its `.git/config`, a file that one includes, a per-worktree config
+/// or the environment), sets an entry [`foreign_config_risk`] names. Reading
+/// config runs nothing.
+fn check_repo_config(env: &dyn Env, wt: &Path) -> io::Result<()> {
+    // Exits 0 whether or not such entries exist: any failure refuses (fail closed).
     let out = git(env, wt, &["config", "--show-scope", "--list", "-z"])?;
     // NUL-terminated `scope`, `key[\nvalue]` pairs.
     let fields: Vec<&str> = out.split_terminator('\0').collect();
@@ -144,11 +163,12 @@ fn check_filters(env: &dyn Env, wt: &Path) -> io::Result<()> {
     }
     let foreign = fields.chunks(2).find_map(|p| {
         let key = p[1].split('\n').next().unwrap_or(p[1]);
-        (key.starts_with("filter.") && p[0] != "global").then_some(key)
+        let why = foreign_config_risk(key).filter(|_| p[0] != "global")?;
+        Some((key, why))
     });
     match foreign {
-        Some(key) => Err(unsafe_state(format!(
-            "the repository defines a git filter driver ({key}); not inspected"
+        Some((key, why)) => Err(unsafe_state(format!(
+            "the repository {why} ({key}); not inspected"
         ))),
         None => Ok(()),
     }
@@ -156,7 +176,7 @@ fn check_filters(env: &dyn Env, wt: &Path) -> io::Result<()> {
 
 /// Refuses worktrees whose state this tool does not inspect.
 fn check_inspectable(env: &dyn Env, wt: &Path) -> io::Result<()> {
-    check_filters(env, wt)?;
+    check_repo_config(env, wt)?;
     let top = git(env, wt, &["rev-parse", "--show-toplevel"])?;
     let top = PathBuf::from(top.trim_end_matches('\n'));
     match (top.canonicalize(), wt.canonicalize()) {

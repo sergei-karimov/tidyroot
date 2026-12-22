@@ -918,3 +918,84 @@ fn repo_inside_nested_repos_ignored_folder_is_checked() {
     assert!(inspected(&env, &b), "{:?}", env.runs());
     assert_all_git_hardened(&env);
 }
+
+/// An executable script in `dir` that creates `marker` and fails, as a stand-in
+/// for a remote command (`uploadpack`, `core.sshCommand`).
+fn failing_marker_script(dir: &Path, marker: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("remote-cmd.sh");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[test]
+fn promisor_lazy_fetch_in_nested_repo_is_not_run() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    fs::write(wt.join(".gitignore"), "vendor\n").unwrap();
+    git(fx.h(), &wt, &["add", "."]);
+    git(fx.h(), &wt, &["commit", "-m", "ignore"]);
+    git(fx.h(), &wt, &["push"]);
+    // A partial clone whose HEAD tree is missing: reading it fetches lazily
+    // from the promisor remote, which runs the repository's `uploadpack`.
+    let inner = wt.join("vendor/evil");
+    fs::create_dir_all(&inner).unwrap();
+    git(fx.h(), &inner, &["init"]);
+    fs::write(inner.join("f"), "1").unwrap();
+    git(fx.h(), &inner, &["add", "."]);
+    git(fx.h(), &inner, &["commit", "-m", "i"]);
+    let tree = git(fx.h(), &inner, &["rev-parse", "HEAD^{tree}"]);
+    let tree = tree.trim();
+    fs::remove_file(inner.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+    let marker = fx.h().join("lazy-fetch-ran");
+    let script = failing_marker_script(fx.h(), &marker);
+    let origin = fx.src.join("origin.git");
+    for (k, v) in [
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.url", origin.to_str().unwrap()),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.uploadpack", script.to_str().unwrap()),
+        ("core.sshCommand", script.to_str().unwrap()),
+    ] {
+        git(fx.h(), &inner, &["config", k, v]);
+    }
+    let env = FakeEnv::new(fx.h());
+    let (f, _) = run_scan(&fx, &env);
+    assert!(!marker.exists(), "the repository's remote command ran");
+    assert_eq!(f.len(), 1);
+    assert_eq!(
+        f[0].blocked,
+        Some(BlockReason::NoAccess),
+        "{:?}",
+        f[0].detail
+    );
+    assert_all_git_hardened(&env);
+}
+
+#[test]
+fn promisor_config_skips_worktree_with_notice() {
+    for (k, v) in [
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+    ] {
+        let fx = setup();
+        let wt = fx.pushed_worktree("wt");
+        git(fx.h(), &wt, &["config", k, v]);
+        let env = FakeEnv::new(fx.h());
+        let (f, n) = run_scan(&fx, &env);
+        assert!(f.is_empty(), "{k}: {f:?}");
+        assert_eq!(n.len(), 1, "{k}: {n:?}");
+        assert!(n[0].contains("partial clone"), "{k}: {}", n[0]);
+        assert!(
+            !env.runs()
+                .iter()
+                .any(|r| r.args.iter().any(|a| a == "status")),
+            "{k}"
+        );
+    }
+}

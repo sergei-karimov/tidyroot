@@ -5,7 +5,7 @@
 //! by core goes through [`run_git`] so none of them runs, and so variables
 //! inherited from the user's shell cannot point git at another repository or
 //! add config.
-//! Filter drivers cannot be switched off by name; see `worktrees::check_filters`.
+//! Filter drivers cannot be switched off by name; see `worktrees::check_repo_config`.
 
 use crate::env::{CmdOutput, Env};
 use std::io;
@@ -28,11 +28,14 @@ const OVERRIDES: [&str; 11] = [
 ];
 
 /// Environment for every git call: no system config, no credential prompt,
-/// no optional locks.
-const GIT_ENV: [(&str, &str); 3] = [
+/// no optional locks, no lazy fetch of a partial clone's missing objects, and
+/// no transport at all (an empty allow list), so no remote command can run.
+const GIT_ENV: [(&str, &str); 5] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ALLOW_PROTOCOL", ""),
 ];
 
 /// The args for `git -C dir <overrides> args...`.
