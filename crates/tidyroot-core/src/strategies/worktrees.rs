@@ -12,6 +12,7 @@ use crate::size::allocated_size;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -287,17 +288,23 @@ pub fn block_for(status: &WorktreeStatus) -> Option<BlockReason> {
 const NESTED_MAX_DEPTH: usize = 8;
 
 /// Directories below `wt` (not `wt` itself) that hold a `.git` entry (file or
-/// directory), at most 8 levels deep, in path order. Symlinks are not followed,
-/// and a nested repository is not descended into: its own check covers it.
-/// `Err` names a directory that could not be read.
+/// directory), at most 8 levels below `wt`, in path order. Symlinks are not
+/// followed. The walk goes on below a nested repository too: a repository in
+/// its ignored folders is seen by no `status` but its own. A directory reached
+/// twice (same device and inode) is listed once. `Err` names a directory that
+/// could not be read.
 fn nested_repos(wt: &Path) -> Result<Vec<PathBuf>, PathBuf> {
-    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), PathBuf> {
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        seen: &mut HashSet<(u64, u64)>,
+        out: &mut Vec<PathBuf>,
+    ) -> Result<(), PathBuf> {
         let entries: io::Result<Vec<_>> = std::fs::read_dir(dir).and_then(|rd| rd.collect());
         let mut entries = entries.map_err(|_| dir.to_path_buf())?;
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
-            // The `.git` of `dir` itself: the outer worktree's own, or one
-            // already handled by the caller.
+            // The `.git` of `dir` itself: its repository is checked as a whole.
             if e.file_name() == ".git" {
                 continue;
             }
@@ -306,16 +313,21 @@ fn nested_repos(wt: &Path) -> Result<Vec<PathBuf>, PathBuf> {
                 continue;
             }
             let sub = e.path();
+            let meta = std::fs::symlink_metadata(&sub).map_err(|_| sub.clone())?;
+            if !seen.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
             if std::fs::symlink_metadata(sub.join(".git")).is_ok() {
-                out.push(sub);
-            } else if depth + 1 < NESTED_MAX_DEPTH {
-                walk(&sub, depth + 1, out)?;
+                out.push(sub.clone());
+            }
+            if depth + 1 < NESTED_MAX_DEPTH {
+                walk(&sub, depth + 1, seen, out)?;
             }
         }
         Ok(())
     }
     let mut out = Vec::new();
-    walk(wt, 0, &mut out)?;
+    walk(wt, 0, &mut HashSet::new(), &mut out)?;
     Ok(out)
 }
 

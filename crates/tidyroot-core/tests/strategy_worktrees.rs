@@ -789,3 +789,60 @@ fn failed_config_read_skips_worktree() {
     assert!(f.is_empty(), "{f:?}");
     assert_eq!(n.len(), 1, "{n:?}");
 }
+
+#[test]
+fn repo_inside_nested_repos_ignored_folder_is_checked() {
+    let fx = setup();
+    let wt = fx.pushed_worktree("wt");
+    // `vendor/` is ignored by the outer worktree, `build/` by the nested `a`,
+    // so neither status sees the repository `b` below them.
+    fs::write(wt.join(".gitignore"), "vendor\n").unwrap();
+    git(fx.h(), &wt, &["add", "."]);
+    git(fx.h(), &wt, &["commit", "-m", "ignore"]);
+    git(fx.h(), &wt, &["push"]);
+    let origin = fx.src.join("origin.git");
+    let vendor = wt.join("vendor");
+    fs::create_dir_all(&vendor).unwrap();
+    git(fx.h(), &vendor, &["clone", origin.to_str().unwrap(), "a"]);
+    let a = vendor.join("a");
+    fs::write(a.join(".git/info/exclude"), "build\n").unwrap();
+    let build = a.join("build");
+    fs::create_dir_all(&build).unwrap();
+    git(fx.h(), &build, &["clone", origin.to_str().unwrap(), "b"]);
+    let b = build.join("b");
+    fs::write(b.join(".git/info/exclude"), "*.secret\n").unwrap();
+    fs::write(b.join("k.secret"), "SECRET=1").unwrap();
+    fs::write(b.join("local.txt"), "x").unwrap();
+    git(fx.h(), &b, &["add", "local.txt"]);
+    git(fx.h(), &b, &["commit", "-m", "local"]);
+
+    let env = FakeEnv::new(fx.h());
+    let (f, n) = run_scan(&fx, &env);
+    assert!(n.is_empty(), "{n:?}");
+    assert_eq!(f.len(), 1);
+    assert_eq!(
+        f[0].blocked,
+        Some(BlockReason::Unpushed { commits: 1 }),
+        "{:?}",
+        f[0].detail
+    );
+    let shown = b.display().to_string();
+    for lang in [Lang::En, Lang::Ru, Lang::Et] {
+        assert!(
+            f[0].detail.iter().any(|d| d.get(lang).contains(&shown)),
+            "{lang:?}: {:?}",
+            f[0].detail
+        );
+        // The deeper repository's ignored files are shown relative to the outer worktree.
+        assert!(
+            f[0].detail
+                .iter()
+                .any(|d| d.get(lang).ends_with(": vendor/a/build/b/k.secret")),
+            "{lang:?}: {:?}",
+            f[0].detail
+        );
+    }
+    assert!(inspected(&env, &a), "{:?}", env.runs());
+    assert!(inspected(&env, &b), "{:?}", env.runs());
+    assert_all_git_hardened(&env);
+}
