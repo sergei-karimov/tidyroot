@@ -106,7 +106,8 @@ struct Survey<'a> {
     dirs: Vec<PathBuf>,
     spotlight: Spotlight<'a>,
     ids: HashMap<PathBuf, Option<String>>,
-    installed: Option<Vec<PathBuf>>,
+    /// Installed bundles; `Err` if they cannot all be listed.
+    installed: Option<Result<Vec<PathBuf>, ()>>,
     /// Bundles that running processes execute from; `Err` if processes cannot be listed.
     running: Option<Result<Vec<PathBuf>, ()>>,
 }
@@ -132,28 +133,12 @@ impl<'a> Survey<'a> {
             .clone()
     }
 
-    /// Every `.app` directly in an applications dir or in one of its
-    /// subfolders (one level; symlinked folders are not entered).
-    fn installed(&mut self) -> Vec<PathBuf> {
-        let dirs = &self.dirs;
+    /// Every installed `.app` that may be a copy of a rule app
+    /// ([`inventory`]); `Err` if the inventory cannot be completed.
+    fn installed(&mut self) -> Result<Vec<PathBuf>, ()> {
+        let (env, dirs) = (self.env, &self.dirs);
         self.installed
-            .get_or_insert_with(|| {
-                let mut found = Vec::new();
-                for dir in dirs {
-                    for entry in read_dir_sorted(dir) {
-                        if is_bundle_name(&entry) {
-                            found.push(entry);
-                        } else if std::fs::symlink_metadata(&entry).is_ok_and(|m| m.is_dir()) {
-                            found.extend(
-                                read_dir_sorted(&entry)
-                                    .into_iter()
-                                    .filter(|p| is_bundle_name(p)),
-                            );
-                        }
-                    }
-                }
-                found
-            })
+            .get_or_insert_with(|| inventory(env, dirs))
             .clone()
     }
 
@@ -197,7 +182,11 @@ impl<'a> Survey<'a> {
         if running.iter().any(|p| *p == c.bundle || same_app(self, p)) {
             return true;
         }
-        for p in self.installed() {
+        // An inventory that cannot be completed may hide a live copy.
+        let Ok(installed) = self.installed() else {
+            return true;
+        };
+        for p in installed {
             if copies.iter().any(|o| o.bundle == p) || !same_app(self, &p) {
                 continue;
             }
@@ -210,13 +199,83 @@ impl<'a> Survey<'a> {
     }
 }
 
-/// Entries of `dir`, sorted; empty if it cannot be read.
-fn read_dir_sorted(dir: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
+/// Folder levels entered below a Toolbox apps root: Toolbox 1.x keeps
+/// `apps/<Product>/ch-0/<build>/<Name>.app`.
+const TOOLBOX_LEVELS: usize = 6;
+
+/// Every `.app` directly in an applications dir or in one of its subfolders,
+/// plus every `.app` up to [`TOOLBOX_LEVELS`] folders below the JetBrains
+/// Toolbox apps root and below the Toolbox custom install location. Symlinks
+/// are not followed and bundles are not entered. A missing root is fine; any
+/// other error reading a folder that has to be entered, or a Toolbox
+/// `.settings.json` that cannot be read or understood, is `Err`.
+fn inventory(env: &dyn Env, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, ()> {
+    let mut found = Vec::new();
+    for dir in dirs {
+        collect_root(dir, 1, &mut found)?;
+    }
+    let toolbox = env
+        .home()
+        .join("Library/Application Support/JetBrains/Toolbox");
+    collect_root(&toolbox.join("apps"), TOOLBOX_LEVELS, &mut found)?;
+    if let Some(location) = toolbox_install_location(&toolbox.join(".settings.json"))? {
+        collect_root(&location, TOOLBOX_LEVELS, &mut found)?;
+    }
+    Ok(found)
+}
+
+/// [`collect_bundles`] for a root folder that may not exist.
+fn collect_root(root: &Path, levels: usize, found: &mut Vec<PathBuf>) -> Result<(), ()> {
+    match read_dir_sorted(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        entries => collect_bundles(entries.map_err(|_| ())?, levels, found),
+    }
+}
+
+/// Adds the bundles among `entries` to `found`, entering real (non-symlink)
+/// folders that are not bundles down to `levels` more levels.
+fn collect_bundles(
+    entries: Vec<PathBuf>,
+    levels: usize,
+    found: &mut Vec<PathBuf>,
+) -> Result<(), ()> {
+    for entry in entries {
+        if is_bundle_name(&entry) {
+            found.push(entry);
+        } else if levels > 0 && std::fs::symlink_metadata(&entry).map_err(|_| ())?.is_dir() {
+            collect_bundles(read_dir_sorted(&entry).map_err(|_| ())?, levels - 1, found)?;
+        }
+    }
+    Ok(())
+}
+
+/// The `install_location` of Toolbox's `.settings.json`; `None` if the file
+/// does not exist or names none. `Err` if it cannot be read or parsed, is not
+/// an object, or its `install_location` is not an absolute path string.
+fn toolbox_install_location(settings: &Path) -> Result<Option<PathBuf>, ()> {
+    let text = match std::fs::read_to_string(settings) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| ())?;
+    let object = value.as_object().ok_or(())?;
+    match object.get("install_location") {
+        None => Ok(None),
+        Some(serde_json::Value::String(s)) if Path::new(s).is_absolute() => {
+            Ok(Some(PathBuf::from(s)))
+        }
+        Some(_) => Err(()),
+    }
+}
+
+/// Entries of `dir`, sorted.
+fn read_dir_sorted(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut v = std::fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<PathBuf>>>()?;
     v.sort();
-    v
+    Ok(v)
 }
 
 fn is_bundle_name(p: &Path) -> bool {

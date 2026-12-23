@@ -1282,3 +1282,163 @@ fn holder_that_must_leave_shared_data_out_leaves_it_out_for_its_group() {
         assert!(left_out_note(f), "{:?}", f.detail);
     }
 }
+
+// ---------- copies outside the applications dirs (JetBrains Toolbox) ----------
+
+const IDEA_RULE: &str = r#"type = "unused_apps", apps = [{ name = "IntelliJ IDEA", bundle = "IntelliJ IDEA.app", leftovers = ["~/Library/Logs/JetBrains/IntelliJIdea*"] }]"#;
+const IDEA_ID: &str = "com.jetbrains.intellij";
+const TOOLBOX: &str = "Library/Application Support/JetBrains/Toolbox";
+
+/// An old unused `~/Applications/IntelliJ IDEA.app` (id IDEA_ID), plus its shared log.
+fn old_idea() -> (tempfile::TempDir, PathBuf, FakeEnv) {
+    let home = tempfile::tempdir().unwrap();
+    let apps = home.path().join("Applications");
+    let log = home
+        .path()
+        .join("Library/Logs/JetBrains/IntelliJIdea2024.3");
+    fs::create_dir_all(&log).unwrap();
+    fs::write(log.join("idea.log"), vec![1u8; 64 * 1024]).unwrap();
+    let app = mkbundle(&apps, "IntelliJ IDEA.app");
+    let env = with_bundle_id(
+        app_env(home.path(), INDEXING_ON)
+            .with_applications_dir(&apps)
+            .with_last_used(&app, now() - DAY * OLD_DAYS),
+        &app,
+        IDEA_ID,
+    );
+    (home, app, env)
+}
+
+/// A recently used, not running copy of IDEA at `bundle` (same id).
+fn recent_idea(env: FakeEnv, bundle: &Path) -> FakeEnv {
+    let copy = mkbundle(bundle.parent().unwrap(), "IntelliJ IDEA.app");
+    with_bundle_id(env.with_last_used(&copy, now() - DAY), &copy, IDEA_ID)
+}
+
+fn idea_with_shared(f: &Finding, home: &Path, app: &Path) -> bool {
+    f.action
+        == Action::Trash {
+            paths: vec![
+                app.to_path_buf(),
+                home.join("Library/Logs/JetBrains/IntelliJIdea2024.3"),
+            ],
+        }
+}
+
+/// The one finding of an IDEA scan offers only the old bundle, no shared data.
+fn assert_no_shared_data(env: &FakeEnv, app: &Path) {
+    let (found, _) = run_events(&rule(IDEA_RULE), env);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(only_bundle(&found[0], app), "{found:?}");
+    assert!(left_out_note(&found[0]), "{:?}", found[0].detail);
+}
+
+/// Restores a folder's mode when dropped, so the temp dir can be removed.
+struct ModeGuard(PathBuf, u32);
+
+impl ModeGuard {
+    fn set(path: &Path, mode: u32) -> ModeGuard {
+        use std::os::unix::fs::PermissionsExt;
+        let old = fs::metadata(path).unwrap().permissions().mode();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        ModeGuard(path.to_path_buf(), old)
+    }
+}
+
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+    }
+}
+
+#[test]
+fn old_idea_alone_keeps_shared_data() {
+    let (home, app, env) = old_idea();
+    let (found, _) = run_events(&rule(IDEA_RULE), &env);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(idea_with_shared(&found[0], home.path(), &app), "{found:?}");
+}
+
+#[test]
+fn deep_toolbox_copy_in_use_keeps_shared_data() {
+    let (home, app, env) = old_idea();
+    let deep = home
+        .path()
+        .join(TOOLBOX)
+        .join("apps/IDEA-U/ch-0/243.1/IntelliJ IDEA.app");
+    let env = recent_idea(env, &deep);
+    assert_no_shared_data(&env, &app);
+}
+
+#[test]
+fn toolbox_install_location_is_inventoried() {
+    let (home, app, env) = old_idea();
+    let tmp = tempfile::tempdir().unwrap();
+    let tools = tmp.path().join("Tools");
+    let settings = home.path().join(TOOLBOX).join(".settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(
+        &settings,
+        serde_json::json!({ "install_location": tools }).to_string(),
+    )
+    .unwrap();
+    let env = recent_idea(env, &tools.join("IntelliJ IDEA.app"));
+    assert_no_shared_data(&env, &app);
+}
+
+#[test]
+fn unreadable_toolbox_dir_withholds_shared_data() {
+    let (home, app, env) = old_idea();
+    let product = home.path().join(TOOLBOX).join("apps/IDEA-U");
+    fs::create_dir_all(&product).unwrap();
+    let _guard = ModeGuard::set(&product, 0o000);
+    assert_no_shared_data(&env, &app);
+}
+
+#[test]
+fn bad_toolbox_settings_withholds_shared_data() {
+    for text in ["not json", r#"{"install_location": 5}"#] {
+        let (home, app, env) = old_idea();
+        let settings = home.path().join(TOOLBOX).join(".settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, text).unwrap();
+        assert_no_shared_data(&env, &app);
+    }
+}
+
+#[test]
+fn toolbox_settings_without_install_location_keeps_shared_data() {
+    let (home, app, env) = old_idea();
+    let settings = home.path().join(TOOLBOX).join(".settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, r#"{"shell_scripts": {"enabled": false}}"#).unwrap();
+    let (found, _) = run_events(&rule(IDEA_RULE), &env);
+    assert!(idea_with_shared(&found[0], home.path(), &app), "{found:?}");
+}
+
+#[test]
+fn unreadable_applications_dir_withholds_shared_data() {
+    let (home, app, env) = old_idea();
+    let sub = home.path().join("Applications/JetBrains");
+    fs::create_dir_all(&sub).unwrap();
+    let _guard = ModeGuard::set(&sub, 0o000);
+    assert_no_shared_data(&env, &app);
+}
+
+#[test]
+fn revalidate_drops_shared_data_when_deep_copy_appears() {
+    let (home, app, env) = old_idea();
+    let r = rule(IDEA_RULE);
+    let (found, _) = run_events(&r, &env);
+    assert!(idea_with_shared(&found[0], home.path(), &app), "{found:?}");
+    let deep = home
+        .path()
+        .join(TOOLBOX)
+        .join("apps/IDEA-U/ch-0/243.1/IntelliJ IDEA.app");
+    let env = recent_idea(env, &deep);
+    assert_eq!(
+        revalidate_with(&found[0], &r, &env),
+        Err(SkipReason::Blocked(BlockReason::ChangedSinceScan))
+    );
+}
