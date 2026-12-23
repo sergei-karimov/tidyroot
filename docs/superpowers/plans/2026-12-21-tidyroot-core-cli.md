@@ -168,15 +168,15 @@ paths = ["~/.gradle/caches"]
 
 **Files:**
 - Create: `crates/tidyroot-core/src/env.rs`, `crates/tidyroot-core/src/testenv.rs`
-- Modify: `crates/tidyroot-core/Cargo.toml` (feature `testenv`, `sysinfo`)
+- Modify: `crates/tidyroot-core/Cargo.toml` (feature `testenv`, `sysinfo`; self dev-dependency `tidyroot-core = { path = ".", features = ["testenv"] }` so integration tests in `tests/` can use `FakeEnv`)
 - Test: `crates/tidyroot-core/tests/env.rs`
 
 **Interfaces:**
 - Produces:
   - `struct CmdOutput { success: bool, stdout: String, stderr: String }`
   - `struct ProcessInfo { pid: u32, exe: PathBuf }`
-  - `trait Env: Send + Sync { fn home(&self) -> &Path; fn which(&self, cmd: &str) -> Option<PathBuf>; fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> std::io::Result<CmdOutput>; fn processes(&self) -> Vec<ProcessInfo>; fn app_last_used(&self, app: &Path) -> Option<SystemTime>; fn now(&self) -> SystemTime; fn applications_dirs(&self) -> Vec<PathBuf>; }`
-  - `SystemEnv::new() -> SystemEnv` — home from `$HOME`; `which` searches `$PATH` plus `/opt/homebrew/bin`, `/usr/local/bin` (GUI apps start without shell PATH); `run` via `std::process::Command` with that extended PATH; `processes` via `sysinfo`; `app_last_used` via `mdls -raw -name kMDItemLastUsedDate` (parse `2026-12-21 16:52:21 +0000`, `(null)` → None); `applications_dirs` = `/Applications`, `~/Applications`.
+  - `trait Env: Send + Sync { fn home(&self) -> &Path; fn which(&self, cmd: &str) -> Option<PathBuf>; fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> std::io::Result<CmdOutput>; fn run_env(&self, program: &str, args: &[&str], cwd: Option<&Path>, envs: &[(&str, &str)]) -> std::io::Result<CmdOutput>; fn processes(&self) -> std::io::Result<Vec<ProcessInfo>>; fn app_last_used(&self, app: &Path) -> Option<SystemTime>; fn now(&self) -> SystemTime; fn applications_dirs(&self) -> Vec<PathBuf>; }`
+  - `SystemEnv::new() -> SystemEnv` — home from `$HOME`; `which` searches `$PATH` plus `/opt/homebrew/bin`, `/usr/local/bin` (GUI apps start without shell PATH); `run` via `std::process::Command` with that extended PATH; `processes` via `sysinfo` (enumeration failure → `Err`; a process whose `exe()` is unavailable falls back to its first command-line argument when that is an absolute path, otherwise it is skipped); `app_last_used` via `mdls -raw -name kMDItemLastUsedDate` (parse `2026-12-21 16:52:21 +0000`, `(null)` → None); `applications_dirs` = `/Applications`, `~/Applications`.
   - `testenv::FakeEnv` (behind `#[cfg(any(test, feature = "testenv"))]`): `FakeEnv::new(home: &Path)`, builder methods `.with_command(program, args_prefix: &[&str], CmdOutput)` (first registered prefix match wins; unregistered → `Err(NotFound)`), `.with_which(cmd)`, `.with_process(exe)`, `.with_last_used(app, SystemTime)`, `.with_now(SystemTime)`, `.with_applications_dir(path)`. `run` of `git` is **passed through to the real git** unless overridden (worktree tests use real repos).
   - `fn is_app_running(processes: &[ProcessInfo], app_name: &str) -> bool` — true iff some `exe` path contains `/{app_name}.app/Contents/MacOS/` or `/{app_name}.app/Contents/` followed by `Frameworks/…/*.app/Contents/MacOS/` (nested helper app).
 
@@ -265,9 +265,9 @@ paths = ["~/.gradle/caches"]
 **Interfaces:**
 - Consumes: `Rule`, `Kind`, `Env`, `expand`, `is_protected`, `allocated_size`
 - Produces:
-  - `enum Action { Trash { paths: Vec<PathBuf> }, Command { program: String, args: Vec<String> }, Worktree { repo: PathBuf, path: PathBuf } }` (serde)
-  - `enum BlockReason { AppRunning { app: String }, Uncommitted { files: usize }, Unpushed { commits: usize }, InUse { pid: u32 }, NoAccess, NotWritable, Protected }` with `fn message(&self, lang: Lang) -> String` (en/ru/et literal strings, e.g. ru `"Закройте {app}"`, `"{files} незакоммиченных файлов"`, `"{commits} коммитов не запушены"`)
-  - `struct Finding { id: String, rule_id: String, category: Category, risk: Risk, title: Localized, description: Localized, after_delete: Localized, detail: Vec<String>, bytes: u64, size_partial: bool, blocked: Option<BlockReason>, action: Action, last_modified: Option<SystemTime> }`; `Finding::default_selected(&self) -> bool` (Green && not blocked)
+  - `enum Action { Trash { paths: Vec<PathBuf> }, Command { program: String, args: Vec<String>, #[serde(default)] env: Vec<(String, String)> }, Worktree { repo: PathBuf, path: PathBuf } }` (serde)
+  - `enum BlockReason { AppRunning { app: String }, Uncommitted { files: usize }, Unpushed { commits: usize }, InUse { pid: u32 }, NoAccess, NotWritable, Protected, ProcessCheckUnavailable }` (`ProcessCheckUnavailable`: the process list could not be read, so running-app/in-use safety cannot be verified — fail closed) with `fn message(&self, lang: Lang) -> String` (en/ru/et literal strings, e.g. ru `"Закройте {app}"`, `"{files} незакоммиченных файлов"`, `"{commits} коммитов не запушены"`)
+  - `struct Finding { id: String, rule_id: String, category: Category, risk: Risk, title: Localized, description: Localized, after_delete: Localized, detail: Vec<Localized>, bytes: u64, size_partial: bool, blocked: Option<BlockReason>, action: Action, last_modified: Option<SystemTime> }`; `Finding::default_selected(&self) -> bool` (Green && not blocked)
   - Finding id format: `"{rule_id}:{key}"`, key = path relative to home (or model/group name for command findings).
   - `enum ScanEvent { Finding(Finding), Notice { rule_id: String, category: Category, message: Localized } }`
   - `struct Config { project_roots: Vec<PathBuf>, unused_app_days: u32, permanent_delete: bool, language: Option<Lang> }`; `Config::default_for(home: &Path) -> Config` (existing default roots, 60, false, None); `Config::load(path: &Path, home: &Path) -> Config` (missing/invalid → default); `Config::save(&self, path: &Path) -> io::Result<()>`
@@ -460,7 +460,7 @@ paths = ["~/.gradle/caches"]
 - Consumes: all strategies (Tasks 6–11), `Catalog`
 - Produces:
   - `strategies::run(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent))` — dispatch by `Kind`
-  - `fn scan(catalog: &Catalog, ctx: &ScanCtx, out: impl FnMut(ScanEvent) + Send)` — for each detected rule (in parallel per rule, `rayon` or `std::thread::scope`), forward events; before forwarding a Finding, if it has no block and any `rule.running_apps` is running (`is_app_running`) → `blocked = AppRunning { app }`; a Trash finding with any path under a running process `exe` → `InUse { pid }`. Events delivered through a single `Mutex`-guarded callback.
+  - `fn scan(catalog: &Catalog, ctx: &ScanCtx, out: impl FnMut(ScanEvent) + Send)` — for each detected rule (in parallel per rule, `rayon` or `std::thread::scope`), forward events; before forwarding a Finding, if it has no block and any `rule.running_apps` is running (`is_app_running`) → `blocked = AppRunning { app }`; a Trash finding with any path under a running process `exe` → `InUse { pid }`. Events delivered through a single `Mutex`-guarded callback. `env.processes()` is read once per scan; if it returns `Err`, every Finding is blocked with `ProcessCheckUnavailable` (fail closed) and one Notice is emitted.
   - `fn scan_collect(catalog: &Catalog, ctx: &ScanCtx) -> (Vec<Finding>, Vec<ScanEvent>)` — convenience (findings sorted by category, then bytes desc; notices separately)
   - `fn selected_total(findings: &[Finding], selected: &HashSet<String>) -> u64` — sums `bytes` of selected, excluding any selected finding whose every Trash path lies inside another selected finding's Trash path or Worktree path.
   - `fn running_app_block(rule: &Rule, procs: &[ProcessInfo], home: &Path) -> Option<BlockReason>` (covers `running_apps` → `AppRunning` and `running_paths` → `InUse`) and `fn in_use_block(paths: &[PathBuf], procs: &[ProcessInfo]) -> Option<BlockReason>` in `safety.rs` (reused by Task 14)
@@ -470,6 +470,7 @@ paths = ["~/.gradle/caches"]
 ```rust
 #[test] fn running_app_blocks_rule_findings() { /* paths rule running_apps ["Visual Studio Code"], FakeEnv process "/Applications/Visual Studio Code.app/Contents/MacOS/Electron" → finding.blocked == AppRunning */ }
 #[test] fn undetected_rule_not_run() {}
+#[test] fn process_list_failure_blocks_everything() { /* FakeEnv .with_process_error() → every finding blocked ProcessCheckUnavailable */ }
 #[test] fn running_paths_block() { /* rule running_paths ["~/sdk/emulator"], process exe home/sdk/emulator/qemu/qemu-system-aarch64 → InUse */ }
 #[test] fn selected_total_dedupes_nested() { /* worktree finding path W (10 MB) + artifact finding W/target (4 MB), both selected → 10 MB; only artifact selected → 4 MB */ }
 #[test] fn findings_sorted_by_category_then_size() {}
@@ -489,6 +490,7 @@ paths = ["~/.gradle/caches"]
 
 **Interfaces:**
 - Produces:
+  - `fn trash_dir() -> io::Result<PathBuf>` — the user's real Trash via `NSFileManager URLForDirectory:NSTrashDirectory inDomain:NSUserDomainMask` (independent of `$HOME`)
   - `fn move_to_trash(path: &Path) -> io::Result<PathBuf>` — `NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error`, returns resulting path in Trash. Symlink is trashed as a link.
   - `struct TrashedItem { finding_id: String, original: PathBuf, in_trash: PathBuf, bytes: u64 }` (serde)
   - `enum JournalEvent { Trashed(TrashedItem), Deleted { finding_id: String, path: PathBuf, bytes: u64 }, CommandRun { finding_id: String, program: String, args: Vec<String>, success: bool, stderr: String }, Skipped { finding_id: String, reason: String }, Purged { path: PathBuf } }` (serde, `tag = "event"`)
@@ -498,7 +500,7 @@ paths = ["~/.gradle/caches"]
 - [ ] **Step 1: Write failing tests**
 
 ```rust
-#[test] fn trash_returns_path_in_trash() { /* temp file → move_to_trash → returned path exists, starts with ~/.Trash, original gone; remove returned path at end */ }
+#[test] fn trash_returns_path_in_trash() { /* temp file → move_to_trash → returned path exists, starts with trash_dir(), original gone; remove returned path at end */ }
 #[test] fn trash_symlink_moves_link_only() { /* link -> target file; trash link → target still exists */ }
 #[test] fn journal_roundtrip() { /* record Trashed + Skipped → trashed_in_session returns the one TrashedItem */ }
 #[test] fn latest_session_picks_newest() {}
@@ -519,12 +521,13 @@ paths = ["~/.gradle/caches"]
 **Interfaces:**
 - Consumes: `Finding`, `Action`, `Catalog`, `ScanCtx`, `move_to_trash`, `Journal`, `worktree_status`, `block_for`, `running_app_block`, `in_use_block`, `is_protected`
 - Produces:
+  - `fn open_files(env: &dyn Env) -> io::Result<Vec<(u32, PathBuf)>>` in `safety.rs` — one `env.run("lsof", &["-n", "-P", "-F", "pn"], None)` call; parse `p<pid>` / `n<path>` lines (absolute paths only); non-zero exit **with non-empty stdout** is normal for lsof (permission noise) and is accepted; spawn failure or empty stdout → `Err`. Spec: "то, что используется запущенным процессом (открытые файлы под путём)".
   - `enum SkipReason { Gone, Blocked(BlockReason) }` with `message(&self, Lang) -> String`
-  - `fn revalidate(f: &Finding, rule: &Rule, ctx: &ScanCtx) -> Result<(), SkipReason>` — Trash: every path still exists (none → `Gone`; some → proceed with the existing ones), not protected, `running_app_block`, `in_use_block`; Worktree: dir exists else `Gone`, `block_for(worktree_status)`, running apps; Command: `which(program)` else `Gone`, running apps.
+  - `fn revalidate(f: &Finding, rule: &Rule, ctx: &ScanCtx) -> Result<(), SkipReason>` — `env.processes()` `Err` → `Blocked(ProcessCheckUnavailable)` for every action; for Trash and Worktree actions, any open file (from `open_files`, read once per `clean` call and passed in via a private context) lying under an action path → `Blocked(InUse { pid })`, and `open_files` `Err` → `Blocked(ProcessCheckUnavailable)`; Trash: every path still exists (none → `Gone`; some → proceed with the existing ones), not protected (a path passes if `!is_protected(p, home) || is_deletable_app_bundle(p, &env.applications_dirs())`), `running_app_block`, `in_use_block`; Worktree: dir exists else `Gone`, `block_for(worktree_status)`, running apps; Command: `which(program)` else `Gone`, running apps.
   - `struct CleanOptions { permanent: bool }`
   - `struct CleanReport { freed_bytes: u64, trashed: Vec<TrashedItem>, skipped: Vec<(String, SkipReason)>, failed: Vec<(String, String)> }`
   - `fn clean(selected: &[Finding], catalog: &Catalog, ctx: &ScanCtx, opts: &CleanOptions, journal: &mut Journal, progress: &mut dyn FnMut(&Finding)) -> CleanReport` — order: Command actions first, then Worktree, then Trash, each largest first; `revalidate` immediately before each; Trash → `move_to_trash` (or `remove_dir_all`/`remove_file` if `permanent`); Worktree → trash the dir, then `git -C repo worktree prune`; Command → `env.run`, success → `freed_bytes += f.bytes`, else `failed`. Every outcome journaled. A finding blocked at scan time is never executed (skipped with its reason).
-  - `fn purge_trashed(items: &[TrashedItem], home: &Path, journal: &mut Journal) -> u64` — permanently removes each `in_trash` that still exists **and** lies under `home/.Trash`; returns bytes removed; others ignored.
+  - `fn purge_trashed(items: &[TrashedItem], trash_root: &Path, journal: &mut Journal) -> u64` — permanently removes each `in_trash` that still exists **and** lies under `trash_root` (callers pass `trash_dir()`); returns bytes removed; others ignored.
 
 - [ ] **Step 1: Write failing tests**
 
@@ -533,12 +536,19 @@ paths = ["~/.gradle/caches"]
 #[test] fn gone_between_scan_and_clean_is_skipped() { /* scan, then rm -rf path, then clean → skipped Gone, failed empty */ }
 #[test] fn worktree_dirtied_after_scan_is_skipped() { /* real repo; scan clean worktree; then create untracked file; clean → skipped Blocked(Uncommitted) and dir still exists */ }
 #[test] fn worktree_removed_via_trash_and_pruned() { /* clean pushed worktree → dir gone from original place, `git worktree list` no longer lists it, branch still exists */ }
+#[test] fn open_file_under_path_blocks() { /* FakeEnv lsof output "p42\nn<path>/lib/x.dylib\n" → skipped Blocked(InUse{pid:42}), path still exists */ }
+#[test] fn lsof_failure_blocks_trash() { /* lsof not registered → skipped Blocked(ProcessCheckUnavailable) */ }
 #[test] fn app_started_after_scan_blocks() { /* FakeEnv: after scan add process → skipped Blocked(AppRunning) */ }
 #[test] fn blocked_at_scan_never_executed() {}
 #[test] fn command_failure_reported() { /* FakeEnv docker builder prune → success false → failed has it, freed 0 */ }
 #[test] fn nested_item_gone_after_parent() { /* worktree W + W/target selected → worktree cleaned, target skipped Gone, failed empty */ }
 #[test] fn permanent_option_deletes() { /* permanent: true → path gone, trashed empty */ }
-#[test] fn purge_only_touches_own_trash_items() { /* TrashedItem in_trash outside ~/.Trash → untouched; inside → removed */ }
+#[test] fn purge_only_touches_own_trash_items() { /* trash_root = temp dir: TrashedItem in_trash outside it → untouched; inside → removed */ }
+```
+
+Tests that trash real temp files (any test here using `move_to_trash`) must purge what they trashed with `purge_trashed(.., &trash_dir()?, ..)` or remove it directly.
+
+```rust
 ```
 
 - [ ] **Step 2–4:** `cargo test -p tidyroot-core --test clean` FAIL → implement → PASS
@@ -609,7 +619,7 @@ Every rule has `title`, `description`, `after_delete` in en, ru, et, written for
 - Test: `crates/tidyroot-cli/tests/cli.rs` (uses `assert_cmd` + a temp `HOME`)
 
 **Interfaces:**
-- Consumes: `Catalog::load`, `Config::load`, `SystemEnv`, `scan_collect`, `clean`, `purge_trashed`, `Journal`, `latest_session`, `trashed_in_session`, `selected_total`, `lang_from_apple_languages`
+- Consumes: `Catalog::load`, `Config::load`, `SystemEnv`, `scan_collect`, `clean`, `purge_trashed`, `trash_dir`, `Journal`, `latest_session`, `trashed_in_session`, `selected_total`, `lang_from_apple_languages`
 - Produces commands:
   - `tidyroot scan [--json] [--lang en|ru|et]` — human output grouped by category: header with category total, rows `<risk-mark> <size> <title> — <id>` plus indented detail and `⛔ <reason>` for blocked; notices at the end; footer "default selection: X". Sizes human-readable binary (`6.1 GB`). `--json` prints `{ "findings": [...], "notices": [...] }` (serde of `Finding`).
   - `tidyroot clean [<id>...] [--defaults] [--yes] [--permanent] [--lang]` — rescans; selection = ids given (+ default-selected if `--defaults`); unknown id → error exit 2 listing it; blocked ids → printed and excluded; prints confirmation list (yellow/red/commands called out separately) and total from `selected_total`; asks `Delete? [y/N]` unless `--yes`; runs `clean`; prints report (freed / in Trash / skipped with reasons / failed); "Tidyroot moved X to Trash — run `tidyroot purge-trash --last` to delete permanently". Exit 1 if any failed.

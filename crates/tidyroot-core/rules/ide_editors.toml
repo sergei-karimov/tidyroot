@@ -1,0 +1,155 @@
+[[rule]]
+id = "jetbrains-old-versions"
+category = "ide_editors"
+risk = "green"
+title = { en = "Old JetBrains IDE versions", ru = "Старые версии IDE JetBrains", et = "JetBrainsi IDE vanad versioonid" }
+description = { en = "Caches and logs left by older versions of JetBrains IDEs (IntelliJ IDEA, GoLand, WebStorm and others). For each IDE the newest version is kept.", ru = "Кэши и логи, оставшиеся от старых версий IDE JetBrains (IntelliJ IDEA, GoLand, WebStorm и др.). Для каждой IDE самая новая версия сохраняется.", et = "JetBrainsi IDE-de (IntelliJ IDEA, GoLand, WebStorm jt) vanemate versioonide järele jäänud vahemälud ja logid. Iga IDE uusim versioon jäetakse alles." }
+after_delete = { en = "The current IDE version is not affected. The IDE rebuilds the caches and logs it needs.", ru = "Текущая версия IDE не затрагивается. IDE пересоздаст нужные ей кэши и логи.", et = "IDE praegust versiooni see ei mõjuta. IDE ehitab vajalikud vahemälud ja logid uuesti üles." }
+detect = { paths = ["~/Library/Caches/JetBrains", "~/Library/Logs/JetBrains"] }
+
+[rule.kind]
+type = "versioned"
+parents = ["~/Library/Caches/JetBrains", "~/Library/Logs/JetBrains"]
+keep = "newest"
+group_by = '^(?P<name>[A-Za-z]+)(?P<version>\d{4}\.\d+)$'
+
+[[rule]]
+id = "jetbrains-old-settings"
+category = "ide_editors"
+risk = "yellow"
+title = { en = "Old JetBrains IDE settings", ru = "Настройки старых версий IDE JetBrains", et = "JetBrainsi IDE vanade versioonide seaded" }
+description = { en = "Folders of older JetBrains IDE versions in Application Support. They hold that version's settings, scratch files, consoles and local database connections. For each IDE the newest version is kept.", ru = "Папки старых версий IDE JetBrains в Application Support. В них лежат настройки этой версии, черновые файлы (scratches), консоли и локальные подключения к базам данных. Для каждой IDE самая новая версия сохраняется.", et = "JetBrainsi IDE vanemate versioonide kaustad kaustas Application Support. Neis on selle versiooni seaded, mustandfailid (scratches), konsoolid ja kohalikud andmebaasiühendused. Iga IDE uusim versioon jäetakse alles." }
+after_delete = { en = "The current IDE version is not affected. The old version's settings, scratches, consoles and database connections go to the Trash and can be restored; check them before you confirm.", ru = "Текущая версия IDE не затрагивается. Настройки, черновики (scratches), консоли и подключения к базам старой версии уходят в Корзину, их можно вернуть; проверьте их перед подтверждением.", et = "IDE praegust versiooni see ei mõjuta. Vana versiooni seaded, mustandid (scratches), konsoolid ja andmebaasiühendused liiguvad prügikasti ja neid saab taastada; kontrolli neid enne kinnitamist." }
+detect = { paths = ["~/Library/Application Support/JetBrains"] }
+
+[rule.kind]
+type = "versioned"
+parents = ["~/Library/Application Support/JetBrains"]
+keep = "newest"
+group_by = '^(?P<name>[A-Za-z]+)(?P<version>\d{4}\.\d+)$'
+
+[[rule]]
+id = "vscode-old-extensions"
+category = "ide_editors"
+risk = "green"
+title = { en = "Old VS Code extension versions", ru = "Старые версии расширений VS Code", et = "VS Code'i laienduste vanad versioonid" }
+description = { en = "Extension versions that VS Code has marked as obsolete after an update (listed in .obsolete) and that no profile uses. The current versions are not touched.", ru = "Версии расширений, которые VS Code пометил устаревшими после обновления (перечислены в .obsolete) и которые не использует ни один профиль. Актуальные версии не затрагиваются.", et = "Laienduste versioonid, mille VS Code on pärast uuendust aegunuks märkinud (loetletud failis .obsolete) ja mida ükski profiil ei kasuta. Praeguseid versioone ei puudutata." }
+after_delete = { en = "Nothing visible changes: VS Code no longer uses these versions. Close VS Code first.", ru = "Ничего заметного не меняется: VS Code эти версии больше не использует. Сначала закройте VS Code.", et = "Midagi märgatavat ei muutu: VS Code neid versioone enam ei kasuta. Sulge kõigepealt VS Code." }
+detect = { paths = ["~/.vscode"] }
+running_apps = ["Visual Studio Code"]
+
+[rule.kind]
+type = "vscode_obsolete"
+extensions_dir = "~/.vscode/extensions"
+
+[[rule]]
+id = "vscode-caches"
+category = "ide_editors"
+risk = "green"
+title = { en = "VS Code caches and logs", ru = "Кэши и логи VS Code", et = "VS Code'i vahemälud ja logid" }
+description = { en = "Temporary data of VS Code: cached extension installers, compiled code cache, GPU caches and logs.", ru = "Временные данные VS Code: кэш установщиков расширений, кэш скомпилированного кода, GPU-кэши и логи.", et = "VS Code'i ajutised andmed: laienduste paigaldusfailide vahemälu, kompileeritud koodi vahemälu, GPU vahemälud ja logid." }
+after_delete = { en = "VS Code recreates them on start; the first launch may be a bit slower. Settings and extensions stay. Close VS Code first.", ru = "VS Code создаст их заново при запуске; первый запуск может быть чуть медленнее. Настройки и расширения остаются. Сначала закройте VS Code.", et = "VS Code loob need käivitamisel uuesti; esimene käivitus võib olla veidi aeglasem. Seaded ja laiendused jäävad alles. Sulge kõigepealt VS Code." }
+detect = { paths = ["~/Library/Application Support/Code"] }
+running_apps = ["Visual Studio Code"]
+
+[rule.kind]
+type = "paths"
+paths = [
+  "~/Library/Application Support/Code/CachedExtensionVSIXs",
+  "~/Library/Application Support/Code/CachedData",
+  "~/Library/Application Support/Code/Cache",
+  "~/Library/Application Support/Code/GPUCache",
+  "~/Library/Application Support/Code/DawnWebGPUCache",
+  "~/Library/Application Support/Code/DawnGraphiteCache",
+  "~/Library/Application Support/Code/logs",
+  "~/Library/Application Support/Code/CachedProfilesData",
+]
+
+[[rule]]
+id = "unused-ides"
+category = "ide_editors"
+risk = "yellow"
+title = { en = "Unused IDEs", ru = "Неиспользуемые IDE", et = "Kasutamata IDE-d" }
+description = { en = "JetBrains IDEs and Android Studio that you have not opened for a long time, together with their settings, caches and logs.", ru = "IDE JetBrains и Android Studio, которые вы давно не открывали, вместе с их настройками, кэшами и логами.", et = "JetBrainsi IDE-d ja Android Studio, mida sa pole pikka aega avanud, koos nende seadete, vahemälude ja logidega." }
+after_delete = { en = "The app goes to the Trash and can be restored from there. You can install the IDE again later; its personal settings will be gone.", ru = "Приложение уходит в Корзину, и его можно вернуть оттуда. IDE можно установить снова позже; личные настройки пропадут.", et = "Rakendus liigub prügikasti ja selle saab sealt tagasi tuua. IDE saab hiljem uuesti paigaldada; isiklikud seaded kaovad." }
+
+[rule.kind]
+type = "unused_apps"
+apps = [
+  { name = "IntelliJ IDEA", bundle = "IntelliJ IDEA.app", leftovers = [
+    "~/Library/Application Support/JetBrains/IntelliJIdea20*",
+    "~/Library/Caches/JetBrains/IntelliJIdea20*",
+    "~/Library/Logs/JetBrains/IntelliJIdea20*",
+    "~/Library/Preferences/com.jetbrains.intellij.plist",
+  ] },
+  { name = "IntelliJ IDEA CE", bundle = "IntelliJ IDEA CE.app", leftovers = [
+    "~/Library/Application Support/JetBrains/IdeaIC*",
+    "~/Library/Caches/JetBrains/IdeaIC*",
+    "~/Library/Logs/JetBrains/IdeaIC*",
+    "~/Library/Preferences/com.jetbrains.intellij.ce*.plist",
+  ] },
+  { name = "PyCharm", bundle = "PyCharm.app", leftovers = [
+    "~/Library/Application Support/JetBrains/PyCharm20*",
+    "~/Library/Caches/JetBrains/PyCharm20*",
+    "~/Library/Logs/JetBrains/PyCharm20*",
+    "~/Library/Preferences/com.jetbrains.pycharm.plist",
+  ] },
+  { name = "PyCharm CE", bundle = "PyCharm CE.app", leftovers = [
+    "~/Library/Application Support/JetBrains/PyCharmCE*",
+    "~/Library/Caches/JetBrains/PyCharmCE*",
+    "~/Library/Logs/JetBrains/PyCharmCE*",
+    "~/Library/Preferences/com.jetbrains.pycharm.ce*.plist",
+  ] },
+  { name = "RustRover", bundle = "RustRover.app", leftovers = [
+    "~/Library/Application Support/JetBrains/RustRover*",
+    "~/Library/Caches/JetBrains/RustRover*",
+    "~/Library/Logs/JetBrains/RustRover*",
+    "~/Library/Preferences/com.jetbrains.rustrover*.plist",
+  ] },
+  { name = "CLion", bundle = "CLion.app", leftovers = [
+    "~/Library/Application Support/JetBrains/CLion*",
+    "~/Library/Caches/JetBrains/CLion*",
+    "~/Library/Logs/JetBrains/CLion*",
+    "~/Library/Preferences/com.jetbrains.clion*.plist",
+  ] },
+  { name = "GoLand", bundle = "GoLand.app", leftovers = [
+    "~/Library/Application Support/JetBrains/GoLand*",
+    "~/Library/Caches/JetBrains/GoLand*",
+    "~/Library/Logs/JetBrains/GoLand*",
+    "~/Library/Preferences/com.jetbrains.goland*.plist",
+  ] },
+  { name = "Rider", bundle = "Rider.app", leftovers = [
+    "~/Library/Application Support/JetBrains/Rider*",
+    "~/Library/Caches/JetBrains/Rider*",
+    "~/Library/Logs/JetBrains/Rider*",
+    "~/Library/Preferences/com.jetbrains.rider*.plist",
+  ] },
+  { name = "WebStorm", bundle = "WebStorm.app", leftovers = [
+    "~/Library/Application Support/JetBrains/WebStorm*",
+    "~/Library/Caches/JetBrains/WebStorm*",
+    "~/Library/Logs/JetBrains/WebStorm*",
+    "~/Library/Preferences/com.jetbrains.webstorm*.plist",
+  ] },
+  { name = "DataGrip", bundle = "DataGrip.app", leftovers = [
+    "~/Library/Application Support/JetBrains/DataGrip*",
+    "~/Library/Caches/JetBrains/DataGrip*",
+    "~/Library/Logs/JetBrains/DataGrip*",
+    "~/Library/Preferences/com.jetbrains.datagrip*.plist",
+  ] },
+  { name = "PhpStorm", bundle = "PhpStorm.app", leftovers = [
+    "~/Library/Application Support/JetBrains/PhpStorm*",
+    "~/Library/Caches/JetBrains/PhpStorm*",
+    "~/Library/Logs/JetBrains/PhpStorm*",
+    "~/Library/Preferences/com.jetbrains.phpstorm*.plist",
+  ] },
+  { name = "RubyMine", bundle = "RubyMine.app", leftovers = [
+    "~/Library/Application Support/JetBrains/RubyMine*",
+    "~/Library/Caches/JetBrains/RubyMine*",
+    "~/Library/Logs/JetBrains/RubyMine*",
+    "~/Library/Preferences/com.jetbrains.rubymine*.plist",
+  ] },
+  { name = "Android Studio", bundle = "Android Studio.app", leftovers = [
+    "~/Library/Application Support/Google/AndroidStudio*",
+    "~/Library/Caches/Google/AndroidStudio*",
+  ] },
+]

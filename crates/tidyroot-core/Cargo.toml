@@ -1,0 +1,25 @@
+[package]
+name = "tidyroot-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glob = "0.3.4"
+jwalk = "0.9.0"
+libc = "0.2.192"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSError", "NSPathUtilities", "NSString", "NSArray", "NSObject"] }
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+time = { version = "0.3.55", features = ["formatting", "macros"] }
+toml = "1.2.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tidyroot-core = { path = ".", features = ["testenv"] }
+
+[features]
+testenv = []
