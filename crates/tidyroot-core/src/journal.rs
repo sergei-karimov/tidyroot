@@ -118,6 +118,16 @@ impl Journal {
         self.file.sync_data()
     }
 
+    /// Test helper: a journal over an existing file opened read-only, so `record` fails.
+    #[cfg(test)]
+    pub(crate) fn unwritable(path: &Path) -> io::Result<Journal> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        Ok(Journal {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

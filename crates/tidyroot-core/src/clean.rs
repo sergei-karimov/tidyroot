@@ -457,6 +457,8 @@ pub struct PurgeReport {
     pub removed: Vec<TrashedItem>,
     /// Not purgeable: outside the Trash root, gone, or no longer the item Tidyroot moved.
     pub skipped: Vec<TrashedItem>,
+    /// Failed removals and journal write failures. After a journal write failure
+    /// an item can be in both `removed` (it is gone, its bytes stay counted) and `failed`.
     pub failed: Vec<(TrashedItem, String)>,
     /// Bytes (allocated size) of the removed items.
     pub bytes: u64,
@@ -522,7 +524,10 @@ pub fn purge_trashed(
                 }
             }
         };
-        if journal.record(&event).is_err() {
+        if let Err(e) = journal.record(&event) {
+            report
+                .failed
+                .push((item.clone(), format!("journal write failed: {e}")));
             journal_broken = true;
         }
     }
@@ -531,8 +536,45 @@ pub fn purge_trashed(
 
 #[cfg(test)]
 mod tests {
-    use super::worktree_admin_name;
+    use super::{purge_trashed, worktree_admin_name};
+    use crate::journal::{Journal, TrashedItem};
     use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn purge_journal_failure_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("trash");
+        fs::create_dir(&trash).unwrap();
+        let mk = |name: &str| {
+            let p = trash.join(name);
+            fs::write(&p, b"data").unwrap();
+            let m = fs::symlink_metadata(&p).unwrap();
+            TrashedItem {
+                finding_id: name.into(),
+                original: dir.path().join("orig").join(name),
+                in_trash: p,
+                bytes: 4,
+                dev: Some(m.dev()),
+                ino: Some(m.ino()),
+            }
+        };
+        let (a, b) = (mk("a"), mk("b"));
+        let jpath = dir.path().join("journal.jsonl");
+        fs::write(&jpath, b"").unwrap();
+        let mut journal = Journal::unwritable(&jpath).unwrap();
+
+        let report = purge_trashed(&[a.clone(), b.clone()], &trash, &mut journal);
+
+        assert_eq!(report.removed, vec![a.clone()]);
+        assert!(!a.in_trash.exists());
+        assert_eq!(report.failed.len(), 2);
+        assert_eq!(report.failed[0].0, a);
+        assert!(report.failed[0].1.starts_with("journal write failed"));
+        assert_eq!(report.failed[1].0, b);
+        assert_eq!(report.failed[1].1, "not attempted: journal write failed");
+        assert!(b.in_trash.exists());
+    }
 
     #[test]
     fn admin_name_from_absolute_gitdir() {
