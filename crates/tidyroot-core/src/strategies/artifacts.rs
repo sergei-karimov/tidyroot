@@ -1,7 +1,7 @@
 //! Project artifacts strategy: build output dirs (`target`, `node_modules`, ...) next to project markers.
 
 use crate::config::normalize_roots;
-use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
+use crate::finding::{Action, Finding, ScanCtx, ScanEvent};
 use crate::i18n::Localized;
 use crate::paths::inside_without_symlinks;
 use crate::protected::is_protected;
@@ -10,7 +10,6 @@ use crate::size::allocated_size;
 use glob::Pattern;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_DEPTH: usize = 8;
@@ -149,11 +148,8 @@ impl Walk<'_> {
         if !self.seen.insert(canonical) || is_protected(&path, self.home) {
             return;
         }
-        let denied = std::fs::read_dir(&path)
-            .err()
-            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
-        let (bytes, size_partial, blocked) = if denied {
-            (0, false, Some(BlockReason::NoAccess))
+        let (bytes, size_partial, blocked) = if let Some(b) = super::access_block(&path) {
+            (0, false, Some(b))
         } else {
             let s = allocated_size(&path);
             if s.bytes == 0 {

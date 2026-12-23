@@ -2157,6 +2157,40 @@ impl Drop for ModeGuard {
 }
 
 #[test]
+fn trash_path_unreadable_after_scan_is_blocked() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("tool");
+    blob(&target.join("data"), 4096);
+    let cat = rules(&paths_rule("c", "~/tool", ""));
+    let env = env(home.path());
+    let cfg = Config::default_for(home.path());
+    let found = scan(&cat, &env, &cfg);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].blocked, None);
+
+    let _g = ModeGuard(target.clone(), 0o755);
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+    let ctx = ScanCtx {
+        env: &env,
+        config: &cfg,
+    };
+    assert_eq!(
+        revalidate(&found[0], cat.get("c").unwrap(), &ctx),
+        Err(SkipReason::Blocked(BlockReason::NoAccess))
+    );
+
+    let r = run(&found, &cat, &env, &cfg, false);
+    let _t = TrashGuard::of(&r.report);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::NoAccess)]
+    );
+    assert!(r.report.trashed.is_empty());
+    assert!(fs::symlink_metadata(&target).is_ok());
+}
+
+#[test]
 fn nested_git_that_cannot_be_checked_blocks_worktree() {
     use std::os::unix::fs::PermissionsExt;
     let fx = git_setup();

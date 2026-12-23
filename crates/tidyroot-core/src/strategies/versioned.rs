@@ -9,7 +9,6 @@ use crate::size::allocated_size;
 use regex::Regex;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -248,11 +247,8 @@ fn scan_parent(
             {
                 continue;
             }
-            let denied = std::fs::read_dir(&child.path)
-                .err()
-                .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
-            let (bytes, size_partial, blocked) = if denied {
-                (0, false, Some(BlockReason::NoAccess))
+            let (bytes, size_partial, blocked) = if let Some(b) = super::access_block(&child.path) {
+                (0, false, Some(b))
             } else {
                 let s = allocated_size(&child.path);
                 if s.bytes == 0 {

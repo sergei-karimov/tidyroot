@@ -207,7 +207,11 @@ fn open_file_block(paths: &[PathBuf], open: &[(u32, PathBuf)]) -> Option<BlockRe
 pub(crate) fn existing_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     paths
         .iter()
-        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .filter(|p| {
+            // Only a definite NotFound means gone; other errors fail closed
+            // (the access check then blocks the finding).
+            !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
         .cloned()
         .collect()
 }
@@ -219,7 +223,7 @@ pub fn revalidate(f: &Finding, rule: &Rule, ctx: &ScanCtx) -> Result<(), SkipRea
 }
 
 /// First failing check wins: process list, existence, binding of the action to
-/// its rule, protection, the rule's own live conditions (unused apps), worktree
+/// its rule, protection, access, the rule's own live conditions (unused apps), worktree
 /// state (its own and that of repositories nested in it), running apps / in-use
 /// executables, open files. On success returns the vetted paths to act on
 /// (empty for a Command); the caller must act on exactly these and nothing else.
@@ -250,6 +254,9 @@ pub(crate) fn revalidate_in(
                 .any(|p| is_protected(p, home) && !is_deletable_app_bundle(p, &apps))
             {
                 return blocked(BlockReason::Protected);
+            }
+            if let Some(b) = existing.iter().find_map(|p| strategies::access_block(p)) {
+                return blocked(b);
             }
             if let Some(b) = strategies::revalidate_paths(rule, ctx, paths, &existing) {
                 return blocked(b);

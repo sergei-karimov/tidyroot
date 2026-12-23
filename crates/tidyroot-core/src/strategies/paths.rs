@@ -1,11 +1,10 @@
 //! Fixed-path strategy: one finding per existing expanded path.
 
-use crate::finding::{Action, BlockReason, Finding, ScanCtx, ScanEvent};
+use crate::finding::{Action, Finding, ScanCtx, ScanEvent};
 use crate::paths::expand;
 use crate::protected::is_protected;
 use crate::rules::{Kind, Rule};
 use crate::size::allocated_size;
-use std::io::ErrorKind;
 use std::path::Path;
 
 /// True iff `path` is one of the rule's expanded paths.
@@ -29,16 +28,8 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
             if !seen.insert(path.clone()) || is_protected(&path, home) {
                 continue;
             }
-            let meta = std::fs::symlink_metadata(&path);
-            let denied = match &meta {
-                Err(e) => e.kind() == ErrorKind::PermissionDenied,
-                Ok(m) if m.is_dir() => std::fs::read_dir(&path)
-                    .err()
-                    .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied),
-                Ok(_) => false,
-            };
-            let (bytes, size_partial, blocked) = if denied {
-                (0, false, Some(BlockReason::NoAccess))
+            let (bytes, size_partial, blocked) = if let Some(b) = super::access_block(&path) {
+                (0, false, Some(b))
             } else {
                 let s = allocated_size(&path);
                 if s.bytes == 0 {
@@ -62,7 +53,9 @@ pub fn scan(rule: &Rule, ctx: &ScanCtx, out: &mut dyn FnMut(ScanEvent)) {
                 action: Action::Trash {
                     paths: vec![path.clone()],
                 },
-                last_modified: meta.ok().and_then(|m| m.modified().ok()),
+                last_modified: std::fs::symlink_metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok()),
             }));
         }
     }
