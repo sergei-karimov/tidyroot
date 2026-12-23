@@ -2145,6 +2145,50 @@ fn nested_dirty_worktree_blocks_outer() {
     }
 }
 
+/// Restores a directory's mode on drop, so a failed assertion cannot leave a
+/// temp dir that cannot be cleaned up.
+struct ModeGuard(PathBuf, u32);
+
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+    }
+}
+
+#[test]
+fn nested_git_that_cannot_be_checked_blocks_worktree() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = git_setup();
+    // `sub/` is ignored build output for the outer worktree.
+    let sub = fx.wt.join("target/sub");
+    nested_clone(&fx, &sub);
+    let cat = rules(WT_RULE);
+    let env = env(fx.h());
+    let cfg = fx.config();
+    let before = wt_finding(&scan(&cat, &env, &cfg), &fx);
+    assert_eq!(before.blocked, None, "{:?}", before.detail);
+
+    // Readable but not searchable: `lstat(sub/.git)` fails with EACCES.
+    let _g = ModeGuard(sub.clone(), 0o755);
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o600)).unwrap();
+    let after = wt_finding(&scan(&cat, &env, &cfg), &fx);
+    assert_eq!(
+        after.blocked,
+        Some(BlockReason::NoAccess),
+        "{:?}",
+        after.detail
+    );
+
+    let r = run(std::slice::from_ref(&before), &cat, &env, &cfg, false);
+    let _t = TrashGuard::of(&r.report);
+    assert_eq!(
+        skipped(&r.report),
+        vec![SkipReason::Blocked(BlockReason::NoAccess)]
+    );
+    assert!(r.report.trashed.is_empty());
+}
+
 #[test]
 fn nested_clean_repo_does_not_block() {
     let fx = git_setup();

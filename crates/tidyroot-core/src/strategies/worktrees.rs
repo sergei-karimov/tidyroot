@@ -312,8 +312,8 @@ const NESTED_MAX_DEPTH: usize = 8;
 /// directory), at most 8 levels below `wt`, in path order. Symlinks are not
 /// followed. The walk goes on below a nested repository too: a repository in
 /// its ignored folders is seen by no `status` but its own. A directory reached
-/// twice (same device and inode) is listed once. `Err` names a directory that
-/// could not be read.
+/// twice (same device and inode) is listed once. `Err` names a directory or a
+/// `.git` entry that could not be read or checked (any error but `NotFound`).
 fn nested_repos(wt: &Path) -> Result<Vec<PathBuf>, PathBuf> {
     fn walk(
         dir: &Path,
@@ -344,8 +344,12 @@ fn nested_repos(wt: &Path) -> Result<Vec<PathBuf>, PathBuf> {
             if !seen.insert((meta.dev(), meta.ino())) {
                 continue;
             }
-            if std::fs::symlink_metadata(sub.join(".git")).is_ok() {
-                out.push(sub.clone());
+            // Only `NotFound` means "not a repository"; any other error (for
+            // instance a directory that cannot be searched) fails closed.
+            match std::fs::symlink_metadata(sub.join(".git")) {
+                Ok(_) => out.push(sub.clone()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err(sub.join(".git")),
             }
             if depth + 1 < NESTED_MAX_DEPTH {
                 walk(&sub, depth + 1, seen, out)?;
