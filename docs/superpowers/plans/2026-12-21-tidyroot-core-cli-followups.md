@@ -74,3 +74,12 @@ Deferred minor items from the per-task and final reviews of the 13-finding fix p
   - the case-sensitivity test falls back to a nested-root check on APFS;
   - the lazy-fetch test exercises the config refusal, so the env-var defence is covered only by the hardened-args check.
 - When merging into feat/app, its artifacts `git --literal-pathspecs ls-files` call must go through `git::run_git`.
+
+## From review round 3 (deferred minors)
+
+- `versioned.rs` (`keep = current_symlink`, ~lines 89-95 and 140-151): when `current` exists but cannot be resolved, the rule falls back to "newest version", so the pinned version can be offered. Same fail-open class as round 3; fail closed instead (block the rule with NoAccess).
+- Pin the Toolbox walk depth (`unused_apps.rs`, `TOOLBOX_LEVELS = 6`) with a test; today 3 also passes.
+- Test the `existing_paths` change (`safety.rs`): only NotFound counts as gone.
+- `revalidate` of a worktree reports an EACCES on its path as Gone instead of NoAccess (`safety.rs` ~267). Safe (skipped), but misleading.
+- Cosmetics: `ModeGuard` duplicated (core unit test and `tests/clean.rs`); `paths.rs` calls `symlink_metadata` twice; purge test does not assert `report.bytes`; a Toolbox settings test reads `found[0]` without a length check.
+- Design question: `NESTED_MAX_DEPTH = 8` in `worktrees.rs` — a repository nested deeper is not seen.
